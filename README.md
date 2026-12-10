@@ -31,7 +31,8 @@ a model your operator has provisioned. The example uses the default 30-second
 approval delay and a local required skill. Attach a project-specific check
 as `action.check` (an argv array), or the job records `not_run`.
 
-The images install `autoworker`. To develop locally with Node.js 24 and Git,
+The dispatcher and worker images use Node.js 26 and install `autoworker`.
+To develop locally with Node.js 26 and Git,
 install dependencies with `npm ci`, then use `npm run build` and
 `npm run --silent autoworker -- <command>`. The authoring commands can run
 without a database or credentials:

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { repositoryKey, type ResolvedBinding, type ResolvedConfig } from "../config/resolve.js";
+import type { SourceConfig } from "../config/schema.js";
 import { botBranch, findWorkLink, type WorkLink } from "../db/publication.js";
 import type { InboxDelivery, RuntimeStore, RuntimeTransaction } from "../db/store.js";
-import type { NormalizedEvent, Review, SourceConfig, WorkItemRef } from "../providers/contracts.js";
+import type { NormalizedEvent, Review, WorkItemRef } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { EventDisposition, RuntimeQueue } from "../queue/pg-boss.js";
 import {

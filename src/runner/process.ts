@@ -147,7 +147,7 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
     npm_config_cache: cache,
     npm_config_offline: "true",
     npm_config_userconfig: "/dev/null",
-    npm_config_globalconfig: "/dev/null",
+    npm_config_globalconfig: join(configHome, "npmrc"),
     [keyName]: request.modelApiKey,
   });
   return { subprocess, managed, required };

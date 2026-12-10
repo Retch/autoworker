@@ -1,5 +1,5 @@
 FROM registry.fedoraproject.org/fedora:45 AS base
-RUN dnf -y install nodejs24 nodejs24-npm git-core ca-certificates && dnf clean all
+RUN dnf -y install nodejs26-bin nodejs26-npm-bin git-core ca-certificates && dnf clean all
 
 FROM base AS build
 WORKDIR /build

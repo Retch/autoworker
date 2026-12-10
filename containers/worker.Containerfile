@@ -4,7 +4,7 @@ COPY containers/agent-supervisor.c /build/agent-supervisor.c
 RUN gcc -O2 -Wall -Wextra -Werror -o /build/agent-supervisor /build/agent-supervisor.c
 
 FROM registry.fedoraproject.org/fedora:45 AS worker-base
-RUN dnf -y install nodejs24 nodejs24-npm git-core util-linux shadow-utils ca-certificates && dnf clean all
+RUN dnf -y install nodejs26-bin nodejs26-npm-bin git-core util-linux shadow-utils ca-certificates && dnf clean all
 
 FROM worker-base AS app
 WORKDIR /build
