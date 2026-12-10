@@ -7,13 +7,21 @@ import type { DeliveryAcceptor } from "./accept.js";
  */
 export function createWebhookServer(
   acceptor: Pick<DeliveryAcceptor, "acceptDelivery">,
-  options: { bodyLimit?: number } = {},
+  options: { bodyLimit?: number; isReady?: () => Promise<boolean> } = {},
 ): FastifyInstance {
   const server = Fastify({ bodyLimit: options.bodyLimit ?? 1024 * 1024 });
   server.removeAllContentTypeParsers();
   server.addContentTypeParser<Buffer>("application/json", { parseAs: "buffer" }, (_request, body, done) => {
     done(null, body);
   });
+
+  if (options.isReady) {
+    const isReady = options.isReady;
+    server.get("/readyz", async (_request, reply) => {
+      if (!await isReady().catch(() => false)) return reply.code(503).send({ code: "RUNTIME_NOT_READY" });
+      return { status: "ready" };
+    });
+  }
 
   server.post<{ Params: { sourceId: string }; Body: Buffer }>("/webhooks/:sourceId", async (request, reply) => {
     if (!Buffer.isBuffer(request.body)) return reply.code(400).send({ code: "INVALID_DELIVERY" });

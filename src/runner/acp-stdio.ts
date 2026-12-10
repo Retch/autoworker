@@ -139,6 +139,16 @@ let runnerActive = false;
 let cleanupUnconfirmed = false;
 
 export async function runAgent(request: AgentRequest, signal: AbortSignal): Promise<AgentResult> {
+  return runSession(request, signal, false);
+}
+
+/** Exercise the real isolated launch and model selection without prompting or using a repository. */
+export async function probeAgent(request: AgentRequest, signal: AbortSignal): Promise<void> {
+  await runSession(request, signal, true);
+  signal.throwIfAborted();
+}
+
+async function runSession(request: AgentRequest, signal: AbortSignal, initializeOnly: boolean): Promise<AgentResult> {
   if (cleanupUnconfirmed) throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
   if (runnerActive) throw new RunnerError("ACP_RUNNER_BUSY");
   if (!Number.isSafeInteger(request.deadlineSeconds) || request.deadlineSeconds < 1 || request.deadlineSeconds > 86400) {
@@ -194,6 +204,10 @@ export async function runAgent(request: AgentRequest, signal: AbortSignal): Prom
       if (configOption(updated, "model")?.currentValue !== model.base || configOption(updated, "effort")?.currentValue !== effort) {
         throw new RunnerError("ACP_EFFORT_NOT_SELECTED");
       }
+    }
+    if (initializeOnly) {
+      completed = true;
+      return { stopReason: "end_turn", output: "" };
     }
     const requiredDirectory = process.required;
     const required = request.skills.required.map(skill =>

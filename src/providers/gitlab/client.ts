@@ -25,25 +25,28 @@ export class GitLabClient {
     if (!token || !/^[\x21-\x7e]+$/u.test(token)) {
       throw new Error("The configured GitLab bot token is unavailable or invalid.");
     }
-    return new GitLabConnection(baseUrl, projectId, token);
+    return new GitLabConnection(baseUrl, projectId, token, this.access.readOnly ?? false);
   }
 }
 
 export interface GitLabBotAccess {
   trust: GitLabTokenTrust;
   readSecret: ReadSecret;
+  readOnly?: boolean;
 }
 
 /** A trusted worker connection uses one resolved PAT for identity checks and requests. */
 class GitLabConnection {
   readonly #baseUrl: string;
   readonly #token: string;
+  readonly #readOnly: boolean;
   readonly projectPath: string;
 
-  constructor(baseUrl: string, projectId: number, token: string) {
+  constructor(baseUrl: string, projectId: number, token: string, readOnly: boolean) {
     this.#baseUrl = baseUrl;
     this.projectPath = `/projects/${projectId}`;
     this.#token = token;
+    this.#readOnly = readOnly;
   }
 
   get baseUrl(): string {
@@ -55,6 +58,7 @@ class GitLabConnection {
   }
 
   async post(path: string, data: Record<string, string>): Promise<unknown> {
+    if (this.#readOnly) throw new Error("This GitLab client only permits API reads.");
     return (await this.#request("POST", path, undefined, data)).json();
   }
 
@@ -78,6 +82,7 @@ class GitLabConnection {
    * persistent Git config, command arguments, and the agent environment.
    */
   gitCredential(remoteUrl: string): GitCredential {
+    if (this.#readOnly) throw new Error("This GitLab client does not hand out Git credentials.");
     const remote = this.#trustedUrl(remoteUrl);
     if (remote.search || !remote.pathname.endsWith(".git")) throw new Error("Invalid GitLab repository URL.");
     return { remoteUrl: remote.href, username: "autoworker", password: this.#token };

@@ -15,7 +15,7 @@ export async function resolveSkillLock(catalog: SkillCatalog, previousLock: Skil
     const source = catalog.skills[id];
     if (source.source === "local") continue;
     const previous = Object.hasOwn(previousLock.skills, id) ? previousLock.skills[id] : undefined;
-    if (previous && matchesLock(source, previous) && (!options.update || source.ref === previous.commit)) {
+    if (previous && matchesLock(source, previous) && (!options.update || source.ref.toLowerCase() === previous.commit)) {
       entries.push([id, previous]);
       continue;
     }

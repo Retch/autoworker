@@ -322,10 +322,23 @@ export class RuntimeStore implements RevisionPointerStore {
     return jobRecord(row);
   }
 
-  async getJob(id: string, tx?: RuntimeTransaction): Promise<JobRecord | null> {
+  async getJob(id: string, tx?: RuntimeTransaction, lock = true): Promise<JobRecord | null> {
     const statement = `SELECT ${jobColumns} FROM autoworker.jobs WHERE id = $1`;
-    const result = tx ? await tx.executeSql<JobRow>(`${statement} FOR UPDATE`, [id]) : await this.pool.query<JobRow>(statement, [id]);
+    const result = tx
+      ? await tx.executeSql<JobRow>(lock ? `${statement} FOR UPDATE` : statement, [id])
+      : await this.pool.query<JobRow>(statement, [id]);
     return result.rows[0] ? jobRecord(result.rows[0]) : null;
+  }
+
+  async listJobs(before?: string, limit = 51): Promise<JobRecord[]> {
+    const { rows } = await this.pool.query<JobRow>(`
+      SELECT ${jobColumns} FROM autoworker.jobs
+      WHERE $1::uuid IS NULL OR (created_at, id) < (
+        SELECT created_at, id FROM autoworker.jobs WHERE id = $1
+      )
+      ORDER BY created_at DESC, id DESC LIMIT $2
+    `, [before ?? null, limit]);
+    return rows.map(jobRecord);
   }
 
   async getApproval(id: string, tx: RuntimeTransaction): Promise<ApprovalRecord | null> {

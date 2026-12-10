@@ -1,0 +1,6 @@
+id: pilot
+model: openai/gpt-5.2
+instructions: Make the smallest change that solves the issue. Leave merging to the reviewers.
+permittedActions: [implement, handle_feedback]
+skills:
+  required: [change-summary]

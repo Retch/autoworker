@@ -5,6 +5,8 @@
   "type": "module",
   "engines": { "node": "24.x" },
   "scripts": {
+    "build": "tsc --noCheck --rootDir . --outDir dist && cp -R schemas db dist/",
+    "autoworker": "node dist/src/cli/main.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

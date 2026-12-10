@@ -9,6 +9,13 @@ const migrations = [
   { version: 4, file: new URL("../../db/migrations/004_comment_jobs.sql", import.meta.url) },
 ];
 
+export async function assertRuntimeMigrations(pool: Pool): Promise<void> {
+  const { rows } = await pool.query<{ version: number }>("SELECT version FROM autoworker.schema_migrations ORDER BY version");
+  if (rows.length !== migrations.length || migrations.some(({ version }, index) => rows[index].version !== version)) {
+    throw new Error("The runtime database does not have the expected migrations.");
+  }
+}
+
 /** Call from the deployment's migration owner before serving requests or registering consumers. */
 export async function migrateRuntime(pool: Pool): Promise<void> {
   await inTransaction(pool, async tx => {

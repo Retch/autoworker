@@ -15,8 +15,9 @@ seccomp profile must allow that call and `pidfd_open`. The trusted process also
 needs the normal capabilities for setting UID/GID, dropping the capability
 bounding set (`CAP_SETPCAP`), and managing worker-owned checkout files. Keep
 seccomp enabled; if the host or runtime disallows nested PID namespaces, the
-runner fails rather than falling back to process-group cleanup. Compose and
-Quadlet need to meet these prerequisites when wired in Task 10.
+runner fails rather than falling back to process-group cleanup. The
+[pilot guide](pilot.md#host-and-namespace-requirements) documents the shared
+Compose and Quadlet seccomp policy and capability set.
 
 `containers/agent-supervisor.c` forks a trusted PID 1 into a fresh namespace.
 It closes the worker's stop pipe before launching `setpriv`, which clears

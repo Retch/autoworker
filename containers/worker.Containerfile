@@ -37,3 +37,6 @@ RUN npm ci --omit=dev
 COPY --from=app /build/compiled/src ./src
 COPY db ./db
 COPY schemas ./schemas
+RUN chmod 0755 src/cli/main.js && ln -s /opt/autoworker/app/src/cli/main.js /usr/local/bin/autoworker
+ENTRYPOINT ["node", "/opt/autoworker/app/src/runtime/services.js"]
+CMD ["worker"]

@@ -1,5 +1,63 @@
 # autoworker
 
+Autoworker V1 routes authorized GitLab issue and review events to a single
+OpenCode ACP worker. Changes go to a bot branch and draft merge request for
+human review.
+
+## Author configuration
+
+Start with [the GitLab example](examples/config/), the
+[configuration schemas](schemas/v1/), and the
+[Autoworker authoring skill](.agents/skills/autoworker-config/SKILL.md). Put
+`autoworker.yaml` and the example subdirectories at the root of a separate
+configuration repository. Set the project, bot, and authorized actor IDs for
+your pilot. Choose the webhook verification format your GitLab supports and
+a model your operator has provisioned. The example uses the default 30-second
+approval delay and a local required skill. Attach a project-specific check
+as `action.check` (an argv array), or the job records `not_run`.
+
+The images install `autoworker`. To develop locally with Node.js 24 and Git,
+install dependencies with `npm ci`, then use `npm run build` and
+`npm run --silent autoworker -- <command>`. The authoring commands can run
+without a database or credentials:
+
+```text
+autoworker config validate --config examples/config --output json --non-interactive
+autoworker workflow simulate --config examples/config --binding pilot-implement --event examples/events/gitlab-issue-opened.json --output json
+```
+
+In the config checkout, `config validate` and `workflow simulate` read the
+working tree unless given `--revision <ref>`. `config diff` compares the YAML
+in the working tree with `HEAD`; use `--revision <ref>` for a committed
+candidate and `--base-revision <ref|none>` for a different baseline. Review
+supporting files, including local skill files, in Git as well. In simulation,
+`requestedBinding` identifies the binding used to select the source for the
+sanitized payload. The production router can select a different binding.
+`winner` reports the selected workflow's filters, target, action (including
+any check command), approval delay, and required and optional skills. An
+ignored event has `winner: null` and a reason code. Simulation performs no
+network, live approval, enqueue, or runner operations.
+
+Run `skills lock` in the config checkout to resolve new and changed remote
+skills. `--update` also refreshes unchanged movable references. Review and
+commit `skills.lock.yaml`; neither command activates a revision.
+`workflow export --revision <sha> <workflow-id>` emits a versioned manifest
+containing the workflow, its profile, and selected skill dependencies. Restore
+each `files` entry at its `path` using its `encoding` and Git `mode`. Add
+your own sources and bindings in the destination configuration repository.
+Use dedicated directories for local skills: export rejects directories that
+would include installation bindings, sources, or other configuration.
+Keep credentials out of profiles and skills as well as out of workflow YAML.
+
+## Operate the pilot
+
+Follow the [Podman deployment and GitLab setup guide](docs/operations/pilot.md)
+for startup, secret provisioning, initial `config apply`, runtime diagnostics
+and recovery. `autoworker --help` lists the commands. All support `--non-interactive`
+and `--output json`; they never prompt. JSON responses use stable IDs and
+diagnostic codes. Exit statuses are `0` for success, `1` for failure, `2` for
+usage errors, and `3` for an expired `jobs wait` (the job keeps running).
+
 ## V1 foundation handoff
 
 ### GitLab PAT trust
@@ -22,17 +80,14 @@ a different GitLab instance, provision a separate PAT reference and policy
 entry there. Rotate a PAT under its existing reference only for the same
 instance.
 
-- **Task 9 CLI:** Construct `GitLabTokenTrust` from deployment-controlled data
-  and pass it to `ConfigRepository.applyRevision`, including on first
-  activation. The CLI needs the map to apply a revision; it only needs PAT
-  values when running provider access probes. A missing map or unmatched
-  source prevents activation.
-- **Task 10 worker:** Construct the registry with
-  `createProviderRegistry({ trust, readSecret })`. The client checks the map
-  before looking up or sending the PAT, including for previously accepted
-  revisions. Webhook verification itself needs only the configured webhook
-  secret; the dispatcher event consumer also needs trusted provider read
-  access for approvals and comment verification.
+- **Config apply:** The CLI loads deployment-controlled trust and checks it
+  on every apply, including first activation. Activation needs the map;
+  only `doctor` needs PAT values for its provider read probes.
+- **Service access:** The dispatcher and worker check trusted origins before
+  looking up or sending a PAT, including for previously accepted revisions.
+  Webhook authentication uses only its webhook secret. The dispatcher
+  event consumer uses a separate read-only GitLab token for approval and
+  comment verification.
 - **GitLab permissions:** Use `api` for a classic PAT. Fine-grained PATs need
   `User: Read` for `GET /user` so Autoworker can verify the configured bot.
   Also grant the project-scoped permissions needed by the configured workflow:

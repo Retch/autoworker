@@ -28,6 +28,7 @@ export interface WorkerDependencies {
   /** Private, persistent volume shared by successive instances of the single worker service. */
   runtimeDirectory: string;
   readModelKey(providerId: string): string | undefined | Promise<string | undefined>;
+  onRunnerCleanupUnconfirmed?: () => void;
 }
 
 export class RunWorker {
@@ -43,13 +44,14 @@ export class RunWorker {
     this.publisher = new Publisher({ store, config, providers, control: this.control, worktrees: this.worktrees });
   }
 
-  async register(queue: RuntimeQueue): Promise<string> {
+  async register(queue: RuntimeQueue, recover?: () => Promise<void>): Promise<string> {
     if (this.volumeLock) throw new Error("The runtime worker is already registered.");
     const volume = await claimWorkerVolume(this.deps.runtimeDirectory);
     try {
       await this.deps.store.bindWorkerVolume(volume.id);
       this.volumeLock = volume.lock;
       await this.cleanupWorktrees();
+      await recover?.();
       return await queue.registerRunConsumer(this.deps.store, this.handle);
     } catch (error) {
       this.volumeLock = undefined;
@@ -81,9 +83,17 @@ export class RunWorker {
   }
 
   private readonly handle: RunHandler = async (id, attempt) => {
-    const outcome = await this.runJob(id, attempt.ownership, attempt.retryCount < attempt.retryLimit);
-    if (outcome === "retry") return "retry";
-    if (outcome === "failed" || outcome === "needs_attention") return "terminal_failure";
+    try {
+      const outcome = await this.runJob(id, attempt.ownership, attempt.retryCount < attempt.retryLimit);
+      if (outcome === "retry") return "retry";
+      if (outcome === "failed" || outcome === "needs_attention") return "terminal_failure";
+    } finally {
+      try {
+        assertRunnerAvailable();
+      } catch {
+        this.deps.onRunnerCleanupUnconfirmed?.();
+      }
+    }
   };
 
   private finish(attempt: AttemptRef, state: TerminalState, reason: string): Promise<TerminalState> {
@@ -194,6 +204,7 @@ export class RunWorker {
         };
       } catch (error) {
         preserveWorktree = error instanceof RunnerError && error.code === "ACP_CLEANUP_UNCONFIRMED";
+        if (preserveWorktree) this.deps.onRunnerCleanupUnconfirmed?.();
         throw error;
       } finally {
         await monitor.stop();

@@ -84,7 +84,10 @@ export class RuntimeQueue {
       if ((await this.boss.getQueue(queue.name))?.policy !== queue.policy) {
         throw new Error(`Queue ${queue.name} has an incompatible policy.`);
       }
-      await this.boss.updateQueue(queue.name, queue.options);
+      await this.boss.updateQueue(queue.name, {
+        ...queue.options,
+        deadLetter: "deadLetter" in queue.options ? queue.options.deadLetter : null,
+      });
     }
   }
 

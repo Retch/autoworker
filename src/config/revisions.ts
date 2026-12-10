@@ -23,7 +23,7 @@ export interface RevisionPointerStore {
 }
 
 export const COMMIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const configPath = /^(?:autoworker\.yaml|skills\.lock\.yaml|skills\/catalog\.yaml|(?:sources|profiles|workflows|bindings)\/[^/]+\.yaml)$/u;
+export const configPath = /^(?:autoworker\.yaml|skills\.lock\.yaml|skills\/catalog\.yaml|(?:sources|profiles|workflows|bindings)\/[^/]+\.yaml)$/u;
 const runFile = promisify(execFile);
 
 async function git(directory: string, args: string[], maxBuffer = 8 * 1024 * 1024): Promise<Buffer> {
@@ -38,6 +38,10 @@ async function git(directory: string, args: string[], maxBuffer = 8 * 1024 * 102
 
 export class ConfigRepository {
   constructor(readonly directory: string, readonly skillStore?: string) {}
+
+  async assertAvailable(): Promise<void> {
+    await git(this.directory, ["rev-parse", "--git-dir"]);
+  }
 
   async loadConfig(revision: string): Promise<ConfigSnapshot> {
     if (!revision || revision.startsWith("-") || revision.includes("\0")) {

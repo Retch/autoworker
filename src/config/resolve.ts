@@ -39,6 +39,7 @@ export interface ResolvedConfig {
   limits: PilotLimits;
   sources: ReadonlyMap<string, SourceConfig>;
   profiles: ReadonlyMap<string, ProfileConfig>;
+  workflows: ReadonlyMap<string, WorkflowConfig>;
   bindings: ReadonlyMap<string, ResolvedBinding>;
   catalog: SkillCatalog;
   lock: SkillLock;
@@ -223,6 +224,7 @@ function analyze(snapshot: ConfigSnapshot): { diagnostics: ConfigDiagnostic[]; r
       limits,
       sources: new Map(Array.from(sources, ([id, entry]) => [id, entry.config])),
       profiles: new Map(Array.from(profiles, ([id, entry]) => [id, entry.config])),
+      workflows: new Map(Array.from(workflows, ([id, entry]) => [id, entry.config])),
       bindings: resolvedBindings,
       ...skills,
     },
