@@ -14,3 +14,7 @@ Update `README.md` in the same change when user-facing behavior, setup, or docum
 
 Use the [Autoworker configuration skill](.agents/skills/autoworker-config/SKILL.md)
 when writing or reviewing V1 configuration.
+
+## Commit messages
+
+Use Conventional Commits for all commit messages.
