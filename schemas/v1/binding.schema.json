@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "workflow", "slots"],
+  "properties": {
+    "id": { "$ref": "#/definitions/id" },
+    "workflow": { "$ref": "#/definitions/id" },
+    "enabled": { "type": "boolean", "default": true },
+    "slots": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/definitions/id" },
+      "additionalProperties": { "$ref": "#/definitions/id" }
+    }
+  },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
+  }
+}

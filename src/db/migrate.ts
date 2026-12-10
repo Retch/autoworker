@@ -1,0 +1,30 @@
+import { readFile } from "node:fs/promises";
+import type { Pool } from "pg";
+import { inTransaction } from "./store.js";
+
+const migrations = [
+  { version: 1, file: new URL("../../db/migrations/001_runtime.sql", import.meta.url) },
+];
+
+/** Call from the deployment's migration owner before serving requests or registering consumers. */
+export async function migrateRuntime(pool: Pool): Promise<void> {
+  await inTransaction(pool, async tx => {
+    await tx.executeSql("SELECT pg_advisory_xact_lock(52499713, 1)");
+    await tx.executeSql("CREATE SCHEMA IF NOT EXISTS autoworker");
+    await tx.executeSql(`
+      CREATE TABLE IF NOT EXISTS autoworker.schema_migrations (
+        version integer PRIMARY KEY,
+        applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )
+    `);
+    const installed = await tx.executeSql<{ version: number }>("SELECT version FROM autoworker.schema_migrations");
+    if (installed.rows.some(row => !migrations.some(migration => migration.version === row.version))) {
+      throw new Error("The runtime database has a migration newer than this Autoworker version.");
+    }
+    for (const { version, file } of migrations) {
+      if (installed.rows.some(row => row.version === version)) continue;
+      await tx.executeSql(await readFile(file, "utf8"));
+      await tx.executeSql("INSERT INTO autoworker.schema_migrations (version) VALUES ($1)", [version]);
+    }
+  });
+}

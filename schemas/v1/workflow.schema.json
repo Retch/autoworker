@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "events", "priority", "profile", "slots", "approval", "action"],
+  "properties": {
+    "id": { "$ref": "#/definitions/id" },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["work_item.created", "work_item.updated", "work_item.closed", "work_item.comment.created", "review.comment.created"]
+      }
+    },
+    "filters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "op"],
+        "properties": {
+          "path": { "type": "string", "pattern": "^/(?:[^~/]|~[01])+(?:/(?:[^~/]|~[01])+)*$" },
+          "op": { "enum": ["equals", "exists", "contains", "added"] },
+          "value": { "anyOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "number" }, { "type": "string" }] }
+        },
+        "if": { "properties": { "op": { "const": "exists" } } },
+        "then": { "properties": { "value": false } },
+        "else": { "required": ["value"], "properties": { "value": true } }
+      }
+    },
+    "priority": { "type": "integer", "minimum": -2147483648, "maximum": 2147483647 },
+    "profile": { "$ref": "#/definitions/id" },
+    "slots": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workItems", "repository"],
+      "properties": {
+        "workItems": { "$ref": "#/definitions/id" },
+        "repository": { "$ref": "#/definitions/id" }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "waitSeconds": { "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 30 }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["implement", "handle_feedback", "reply"] },
+        "check": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1, "pattern": "^[^\\u0000]+$" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
+  }
+}
