@@ -151,6 +151,7 @@ export function normalizeEvent(source: SourceConfig, payload: Payload): Normaliz
     actor: { sourceId: source.id, userId, username: typeof user?.username === "string" ? user.username : undefined },
     raw: payload,
     occurredAt: typeof occurredAt === "string" ? occurredAt : undefined,
+    system: attributes.system === true,
   };
   if (type) {
     const iid = attributes.iid;

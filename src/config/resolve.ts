@@ -14,6 +14,7 @@ import {
   type WorkflowConfig,
 } from "./schema.js";
 import type { ConfigSnapshot } from "./revisions.js";
+import { validateSkills, type SkillCatalog, type SkillLock } from "../skills/catalog.js";
 
 interface DocumentEntry<T> {
   file: string;
@@ -37,7 +38,10 @@ export interface ResolvedConfig {
   main: MainConfig;
   limits: PilotLimits;
   sources: ReadonlyMap<string, SourceConfig>;
+  profiles: ReadonlyMap<string, ProfileConfig>;
   bindings: ReadonlyMap<string, ResolvedBinding>;
+  catalog: SkillCatalog;
+  lock: SkillLock;
 }
 
 export class ConfigValidationError extends Error {
@@ -113,6 +117,7 @@ function analyze(snapshot: ConfigSnapshot): { diagnostics: ConfigDiagnostic[]; r
   const profiles = collect("profiles", "profile");
   const workflows = collect("workflows", "workflow");
   const bindings = collect("bindings", "binding");
+  const skills = validateSkills(snapshot.files, profiles.values(), diagnostics);
 
   for (const { file, config } of sources.values()) {
     try {
@@ -217,7 +222,9 @@ function analyze(snapshot: ConfigSnapshot): { diagnostics: ConfigDiagnostic[]; r
       main,
       limits,
       sources: new Map(Array.from(sources, ([id, entry]) => [id, entry.config])),
+      profiles: new Map(Array.from(profiles, ([id, entry]) => [id, entry.config])),
       bindings: resolvedBindings,
+      ...skills,
     },
   };
 }

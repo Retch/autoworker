@@ -5,6 +5,9 @@ import bindingSchema from "../../schemas/v1/binding.schema.json" with { type: "j
 import profileSchema from "../../schemas/v1/profile.schema.json" with { type: "json" };
 import sourceSchema from "../../schemas/v1/source.schema.json" with { type: "json" };
 import workflowSchema from "../../schemas/v1/workflow.schema.json" with { type: "json" };
+import skillCatalogSchema from "../../schemas/v1/skill-catalog.schema.json" with { type: "json" };
+import skillLockSchema from "../../schemas/v1/skill-lock.schema.json" with { type: "json" };
+import type { SkillCatalog, SkillLock } from "../skills/catalog.js";
 
 export type EventType =
   | "work_item.created"
@@ -95,6 +98,8 @@ const validators = {
   profile: ajv.compile<ProfileConfig>(profileSchema),
   workflow: ajv.compile<WorkflowConfig>(workflowSchema),
   binding: ajv.compile<BindingConfig>(bindingSchema),
+  skillCatalog: ajv.compile<SkillCatalog>(skillCatalogSchema),
+  skillLock: ajv.compile<SkillLock>(skillLockSchema),
 };
 
 export type ConfigKind = keyof typeof validators;
@@ -104,6 +109,8 @@ interface ConfigDocuments {
   profile: ProfileConfig;
   workflow: WorkflowConfig;
   binding: BindingConfig;
+  skillCatalog: SkillCatalog;
+  skillLock: SkillLock;
 }
 
 export function pointerSegment(value: string): string {

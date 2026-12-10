@@ -1,0 +1,38 @@
+FROM registry.fedoraproject.org/fedora:45 AS launcher
+RUN dnf -y install gcc glibc-devel && dnf clean all
+COPY containers/agent-supervisor.c /build/agent-supervisor.c
+RUN gcc -O2 -Wall -Wextra -Werror -o /build/agent-supervisor /build/agent-supervisor.c
+
+FROM registry.fedoraproject.org/fedora:45 AS worker-base
+RUN dnf -y install nodejs24 nodejs24-npm git-core util-linux shadow-utils ca-certificates && dnf clean all
+
+FROM worker-base AS app
+WORKDIR /build
+COPY package.json package-lock.json tsconfig.json ./
+RUN npm ci
+COPY src ./src
+COPY schemas ./schemas
+RUN ./node_modules/.bin/tsc --noCheck --rootDir . --outDir /build/compiled
+
+FROM worker-base
+RUN groupadd --gid 12001 autoworker-acp \
+    && useradd --uid 12001 --gid 12001 --no-create-home --shell /sbin/nologin autoworker-acp \
+    && install -d -m 0755 /opt/autoworker /var/lib/autoworker /usr/local/libexec \
+    && install -d -m 0700 /opt/autoworker/npm-seed \
+    && chown 12001:12001 /opt/autoworker/npm-seed
+
+USER 12001:12001
+WORKDIR /opt/autoworker
+RUN HOME=/opt/autoworker/npm-seed npm_config_cache=/opt/autoworker/npm-seed \
+    npx --yes --package=@opencode/cli@2.5.1 -- /usr/bin/true
+
+USER 0:0
+RUN chown -R 0:0 /opt/autoworker/npm-seed && chmod 0755 /opt/autoworker/npm-seed
+COPY --from=launcher --chmod=0755 /build/agent-supervisor /usr/local/libexec/autoworker-agent-supervisor
+COPY --chmod=0755 src/runner/git-credential.mjs /usr/local/libexec/autoworker-git-credential
+WORKDIR /opt/autoworker/app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY --from=app /build/compiled/src ./src
+COPY db ./db
+COPY schemas ./schemas

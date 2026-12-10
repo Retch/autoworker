@@ -1,6 +1,8 @@
 import type { JobResult, PgBoss, QueueOptions } from "pg-boss";
 import { DEFAULT_LIMITS, type PilotLimits } from "../config/schema.js";
-import { wrapBossTransaction, type InboxDelivery, type RuntimeStore, type RuntimeTransaction } from "../db/store.js";
+import {
+  wrapBossTransaction, type AttemptRef, type InboxDelivery, type RuntimeStore, type RuntimeTransaction,
+} from "../db/store.js";
 
 export const EVENT_QUEUE = "autoworker-events";
 export const FAILED_EVENT_QUEUE = "autoworker-events-failed";
@@ -33,6 +35,7 @@ export interface RunAttempt {
   retryCount: number;
   retryLimit: number;
   signal: AbortSignal;
+  ownership: AttemptRef;
 }
 
 /** Successful terminal outcomes can return void. Throw or return "retry" for a transient failure. */
@@ -51,8 +54,13 @@ function timeLimits(limits: Pick<PilotLimits, "queueExpirySeconds" | "queueHeart
 
 export class RuntimeQueue {
   private registeringRun = false;
+  private readonly queueSchema: string;
 
-  constructor(private readonly boss: PgBoss) {}
+  /** Use the same PostgreSQL schema as the PgBoss instance. */
+  constructor(private readonly boss: PgBoss, queueSchema = "pgboss") {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/u.test(queueSchema)) throw new Error("Invalid pg-boss schema.");
+    this.queueSchema = `"${queueSchema}"`;
+  }
 
   /** Call after pg-boss schema setup, from the deployment's migration owner. */
   async configureQueues(retention: QueueRetention): Promise<void> {
@@ -113,7 +121,7 @@ export class RuntimeQueue {
     if (!id) throw new Error("pg-boss did not insert the run job.");
   }
 
-  /** Run on the dispatcher independently of coding jobs. */
+  /** Run independently of coding jobs, in a trusted process with provider read access. */
   registerEventConsumer(store: RuntimeStore, handle: EventHandler): Promise<string> {
     const options = { batchSize: 1, localConcurrency: 1, transactional: true } as const;
     return this.boss.work<EventPayload, void, typeof options>(EVENT_QUEUE, options, async ([job], db) => {
@@ -203,14 +211,42 @@ export class RuntimeQueue {
       return await this.boss.work<RunPayload, void, typeof options>(RUN_QUEUE, options, async ([job]): Promise<JobResult[]> => {
         try {
           if (job.id !== job.data.jobId) throw new Error("The run queue job does not match the runtime job.");
-          const lease = await store.withRunLease(job.id, async leaseSignal => {
-            const signal = AbortSignal.any([job.signal, leaseSignal]);
-            const [current] = await this.boss.findJobs<RunPayload>(RUN_QUEUE, { id: job.id });
-            if (current?.state !== "active" || current.retryCount !== job.retryCount) return "retry";
-            const run = await store.getJob(job.id);
-            if (!run || run.terminalAt) return;
-            signal.throwIfAborted();
-            return handle(job.id, { queueJobId: job.id, retryCount: job.retryCount, retryLimit: job.retryLimit, signal });
+          const lease = await store.withRunLease(job.id, async session => {
+            const signal = AbortSignal.any([job.signal, session.signal]);
+            let startedToken: string | null = null;
+            const assertQueueClaim = async (tx: RuntimeTransaction): Promise<void> => {
+              signal.throwIfAborted();
+              // pg-boss 12.41 updates this row on claim, timeout, heartbeat expiry and settlement.
+              // Retain full timestamp precision after matching the handler's millisecond metadata.
+              const { rows: [current] } = await tx.executeSql<{ started: string }>(`
+                SELECT started_on::text AS started FROM ${this.queueSchema}.job
+                WHERE name = $1 AND id = $2 AND state = 'active' AND retry_count = $3
+                  AND date_trunc('milliseconds', started_on) = $4::timestamptz
+                  AND ($5::timestamptz IS NULL OR started_on = $5)
+                  AND started_on + expire_seconds * interval '1 second' > clock_timestamp()
+                  AND (heartbeat_seconds IS NULL OR
+                    heartbeat_on + heartbeat_seconds * interval '1 second' > clock_timestamp())
+                FOR UPDATE
+              `, [RUN_QUEUE, job.id, job.retryCount, job.startedOn, startedToken]);
+              if (!current) throw new Error("The pg-boss run claim is no longer current.");
+              startedToken = current.started;
+              signal.throwIfAborted();
+            };
+            const transaction: AttemptRef["transaction"] = action => session.transaction(async tx => {
+              await assertQueueClaim(tx);
+              return action(tx);
+            });
+            const claimed = await transaction(async tx => {
+              const attemptId = await store.claimRun(tx, job.id);
+              if (attemptId) return { attemptId };
+              const run = await store.getJob(job.id, tx);
+              return run && !run.terminalAt ? "retry" : undefined;
+            });
+            if (!claimed || claimed === "retry") return claimed;
+            const ownership: AttemptRef = { jobId: job.id, attemptId: claimed.attemptId, signal, transaction, assertQueueClaim };
+            return handle(job.id, {
+              queueJobId: job.id, retryCount: job.retryCount, retryLimit: job.retryLimit, signal, ownership,
+            });
           });
           if (lease.acquired && lease.value === "terminal_failure") return [{ id: job.id, status: "deadletter" }];
           if (lease.acquired && lease.value !== "retry") return [{ id: job.id, status: "completed" }];

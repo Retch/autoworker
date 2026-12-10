@@ -19,7 +19,7 @@
           "additionalItems": false,
           "items": [
             { "const": "--yes" },
-            { "type": "string", "pattern": "^--package=@opencode/cli@2\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$" },
+            { "const": "--package=@opencode/cli@2.5.1" },
             { "const": "--" },
             { "const": "opencode" },
             { "const": "acp" }

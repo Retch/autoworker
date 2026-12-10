@@ -1,6 +1,6 @@
 import type { SourceConfig } from "../../config/schema.js";
 import type {
-  BeforeWrite,
+  DispatchWrite,
   CommentRef,
   DraftReview,
   GitCredential,
@@ -116,6 +116,7 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
       labels: issue.labels,
       title: issue.title,
       description: typeof issue.description === "string" ? issue.description : "",
+      updatedAt: typeof issue.updated_at === "string" ? issue.updated_at : undefined,
       url: typeof issue.web_url === "string" ? issue.web_url : undefined,
     };
   }
@@ -151,16 +152,16 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     return match;
   }
 
-  async createDraftReview(source: SourceConfig, draft: DraftReview, beforeWrite?: BeforeWrite): Promise<Review> {
+  async createDraftReview(source: SourceConfig, draft: DraftReview, dispatch: DispatchWrite): Promise<Review> {
     const api = await this.client.connect(source);
     await this.requireBotIdentity(api, source);
-    await beforeWrite?.();
-    const review = reviewFrom(source, await api.post(`${api.projectPath}/merge_requests`, {
+    const data = {
       source_branch: draft.sourceBranch,
       target_branch: draft.targetBranch,
       title: `Draft: ${draft.title}`,
       description: draft.description,
-    }));
+    };
+    const review = reviewFrom(source, await dispatch(() => api.post(`${api.projectPath}/merge_requests`, data)));
     if (
       !review.draft || review.state !== "opened" || review.author.userId !== source.policy.botUserId ||
       review.sourceProjectId !== source.projectId || review.sourceBranch !== draft.sourceBranch ||
@@ -199,9 +200,9 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     if (operation.kind === "load" || !original) throw new Error("The original GitLab discussion note was not found.");
 
     await this.requireBotIdentity(api, source);
-    await operation.beforeWrite?.();
     const notesPath = original.thread.individualNote ? `${path}/notes` : `${path}/discussions/${original.thread.id}/notes`;
-    const note = noteFrom(source, await api.post(notesPath, { body: `${operation.body}\n\n${marker}` }));
+    const body = `${operation.body}\n\n${marker}`;
+    const note = noteFrom(source, await operation.dispatch(() => api.post(notesPath, { body })));
     if (note.author.userId !== source.policy.botUserId) throw new Error("GitLab returned a reply by an unexpected user.");
     return { kind: "reply", note, existing: false };
   }

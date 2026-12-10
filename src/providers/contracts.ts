@@ -54,6 +54,7 @@ export interface WorkItem {
   labels: string[];
   title: string;
   description: string;
+  updatedAt?: string;
   url?: string;
 }
 
@@ -64,6 +65,7 @@ interface EventBase {
   /** Available for explicit provider-specific filters while the delivery is pending. */
   raw: Payload;
   occurredAt?: string;
+  system?: boolean;
 }
 
 export type NormalizedEvent =
@@ -108,7 +110,8 @@ export interface DraftReview {
   description: string;
 }
 
-export type BeforeWrite = () => Promise<void>;
+/** Invoke the already prepared request under the worker's final authorization fence. */
+export type DispatchWrite = <T>(begin: () => Promise<T>) => Promise<T>;
 
 export interface ThreadNote {
   id: number;
@@ -128,7 +131,7 @@ export interface ReviewThread {
 export type ThreadOperation =
   | { kind: "load" }
   | { kind: "find_reply"; marker: string }
-  | { kind: "reply"; marker: string; body: string; beforeWrite?: BeforeWrite };
+  | { kind: "reply"; marker: string; body: string; dispatch: DispatchWrite };
 
 export type ThreadResult =
   | { kind: "thread"; thread: ReviewThread; note: ThreadNote }
@@ -144,7 +147,7 @@ export interface WorkItemProvider {
 export interface ReviewProvider {
   loadReview(source: SourceConfig, ref: ReviewRef): Promise<Review>;
   findOpenReviewByBranch(source: SourceConfig, sourceBranch: string, targetBranch: string): Promise<Review | null>;
-  createDraftReview(source: SourceConfig, draft: DraftReview, beforeWrite?: BeforeWrite): Promise<Review>;
+  createDraftReview(source: SourceConfig, draft: DraftReview, dispatch: DispatchWrite): Promise<Review>;
   findOrReplyToThread(source: SourceConfig, ref: CommentRef, operation: ThreadOperation): Promise<ThreadResult>;
 }
 

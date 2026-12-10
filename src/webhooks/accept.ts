@@ -11,6 +11,7 @@ import {
 } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { RuntimeQueue } from "../queue/pg-boss.js";
+import { revokeFromAuthenticatedEvent } from "../workflows/approval.js";
 
 export type { RawDelivery } from "../providers/contracts.js";
 
@@ -37,8 +38,7 @@ interface DeliveryDependencies {
   providers: ProviderRegistry;
   readWebhookSecret: ReadSecret;
   /**
-   * Task 4's synchronous revocation hook. Called once for a newly persisted,
-   * authenticated event, inside the inbox transaction and before acknowledgement.
+   * Optional additional hook, inside the inbox transaction and before acknowledgement.
    */
   onAuthenticatedEvent?: (tx: RuntimeTransaction, event: NormalizedEvent, config: ResolvedConfig) => Promise<void>;
 }
@@ -47,7 +47,10 @@ export class DeliveryAcceptor {
   constructor(private readonly dependencies: DeliveryDependencies) {}
 
   acceptDelivery(input: RawDelivery): Promise<Acceptance> {
-    const { config, store, queue, providers, readWebhookSecret, onAuthenticatedEvent } = this.dependencies;
+    const {
+      config, store, queue, providers, readWebhookSecret,
+      onAuthenticatedEvent,
+    } = this.dependencies;
     return store.transaction(async tx => {
       // Take a shared lock on the active pointer so apply cannot interleave with
       // an inbox insert or the synchronous revocation hook.
@@ -77,6 +80,7 @@ export class DeliveryAcceptor {
       }
       const deliveryId = await store.insertDelivery(tx, { ...metadata, eventType: normalized.event.type, body: input.body });
       if (!deliveryId) return { kind: "duplicate" };
+      await revokeFromAuthenticatedEvent(tx, normalized.event, resolved);
       await onAuthenticatedEvent?.(tx, normalized.event, resolved);
       await queue.enqueueEvent(tx, deliveryId);
       return { kind: "accepted", deliveryId };

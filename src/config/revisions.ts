@@ -3,20 +3,27 @@ import { promisify } from "node:util";
 import type { GitLabTokenTrust } from "./credential-trust.js";
 import { resolveConfig, type ResolvedConfig } from "./resolve.js";
 import type { ConfigDiagnostic } from "./schema.js";
+import type { ActiveRevisionChange } from "../db/store.js";
+import { revokeOnRevisionChange } from "../workflows/approval.js";
+import { stageRevisionSkills } from "../skills/lock.js";
+import { readGitSkill } from "../skills/resolver.js";
+import type { SkillBundle } from "../skills/bundle.js";
 
 export interface ConfigSnapshot {
   readonly revision: string;
   readonly files: ReadonlyMap<string, string>;
   readonly diagnostics: readonly ConfigDiagnostic[];
+  readonly skillStore?: string;
+  readonly readSkill?: (directory: string) => Promise<SkillBundle>;
 }
 
 export interface RevisionPointerStore {
   getActiveRevision(): Promise<string | null>;
-  compareAndSetActiveRevision(expected: string | null, revision: string): Promise<boolean>;
+  compareAndSetActiveRevision(expected: string | null, revision: string, onChange?: ActiveRevisionChange): Promise<boolean>;
 }
 
 export const COMMIT_SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
-const configPath = /^(?:autoworker\.yaml|(?:sources|profiles|workflows|bindings)\/[^/]+\.yaml)$/u;
+const configPath = /^(?:autoworker\.yaml|skills\.lock\.yaml|skills\/catalog\.yaml|(?:sources|profiles|workflows|bindings)\/[^/]+\.yaml)$/u;
 const runFile = promisify(execFile);
 
 async function git(directory: string, args: string[], maxBuffer = 8 * 1024 * 1024): Promise<Buffer> {
@@ -30,7 +37,7 @@ async function git(directory: string, args: string[], maxBuffer = 8 * 1024 * 102
 }
 
 export class ConfigRepository {
-  constructor(readonly directory: string) {}
+  constructor(readonly directory: string, readonly skillStore?: string) {}
 
   async loadConfig(revision: string): Promise<ConfigSnapshot> {
     if (!revision || revision.startsWith("-") || revision.includes("\0")) {
@@ -42,7 +49,8 @@ export class ConfigRepository {
       .then(ref => ref.length > 0)) {
       throw new Error(`Configuration commit ${sha} is not reachable from a Git ref.`);
     }
-    const tree = (await git(this.directory, ["ls-tree", "-r", "-z", sha, "--", "autoworker.yaml", "sources", "profiles", "workflows", "bindings"]))
+    const tree = (await git(this.directory, ["ls-tree", "-r", "-z", sha, "--",
+      "autoworker.yaml", "sources", "profiles", "workflows", "bindings", "skills/catalog.yaml", "skills.lock.yaml"]))
       .toString("utf8");
     const files = new Map<string, string>();
     const diagnostics: ConfigDiagnostic[] = [];
@@ -62,7 +70,8 @@ export class ConfigRepository {
         diagnostics.push({ code: "INVALID_UTF8", file, fieldPath: "", message: "Configuration must be UTF-8." });
       }
     }
-    return { revision: sha, files, diagnostics };
+    return { revision: sha, files, diagnostics, skillStore: this.skillStore,
+      readSkill: directory => readGitSkill(this.directory, sha, directory) };
   }
 
   async applyRevision(
@@ -78,11 +87,14 @@ export class ConfigRepository {
     const snapshot = await this.loadConfig(revision);
     const resolved = resolveConfig(snapshot);
     trust.assertConfig(resolved);
+    await stageRevisionSkills(snapshot, resolved);
     await prepare?.(snapshot, resolved);
 
     // Pin before publishing the pointer. A losing CAS may leave a harmless Git ref.
     await git(this.directory, ["update-ref", `refs/autoworker/revisions/${snapshot.revision}`, snapshot.revision]);
-    if (!await store.compareAndSetActiveRevision(expected === "none" ? null : expected, snapshot.revision)) {
+    if (!await store.compareAndSetActiveRevision(
+      expected === "none" ? null : expected, snapshot.revision, revokeOnRevisionChange(this),
+    )) {
       throw new ActiveRevisionConflict();
     }
     return snapshot;

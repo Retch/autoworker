@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import type { Db } from "pg-boss";
 import { COMMIT_SHA, type RevisionPointerStore } from "../config/revisions.js";
 import type { EventType } from "../config/schema.js";
@@ -19,6 +19,16 @@ export function wrapBossTransaction(tx: Db): RuntimeTransaction {
 export async function inTransaction<T>(pool: Pool, action: (tx: RuntimeTransaction) => Promise<T>): Promise<T> {
   const client = await pool.connect();
   let releaseError: Error | undefined;
+  try {
+    return await transactionOn(client, action, error => { releaseError = error; });
+  } finally {
+    client.release(releaseError);
+  }
+}
+
+async function transactionOn<T>(
+  client: PoolClient, action: (tx: RuntimeTransaction) => Promise<T>, discard: (error: Error) => void,
+): Promise<T> {
   const tx: RuntimeTransaction = {
     async executeSql<Row>(text: string, values?: unknown[]): Promise<{ rows: Row[] }> {
       const result = await client.query(text, values);
@@ -34,11 +44,9 @@ export async function inTransaction<T>(pool: Pool, action: (tx: RuntimeTransacti
     try {
       await client.query("ROLLBACK");
     } catch {
-      releaseError = new Error("Could not roll back runtime transaction.");
+      discard(new Error("Could not roll back runtime transaction."));
     }
     throw error;
-  } finally {
-    client.release(releaseError);
   }
 }
 
@@ -68,7 +76,9 @@ export type NewDelivery = AcceptedDeliveryMetadata & (
 );
 
 export interface NewJob {
+  /** Accepted action route, including the comment workflow for follow-ups. */
   bindingId: string;
+  /** Separate implementation approval scope, referenced by generation ID. */
   approvalId?: string;
   workItemSourceId: string;
   workItemProjectKey: string;
@@ -87,6 +97,27 @@ export type JobState =
 
 type TerminalRunQueueState = "cancelled" | "completed" | "failed" | "missing";
 type RunLeaseResult<T> = { acquired: false } | { acquired: true; value: T };
+
+export interface RunLease {
+  signal: AbortSignal;
+  transaction<T>(action: (tx: RuntimeTransaction) => Promise<T>): Promise<T>;
+}
+
+export interface AttemptRef extends RunLease {
+  jobId: string;
+  attemptId: string;
+  /** Recheck pg-boss within the current lease transaction, including expiry. */
+  assertQueueClaim(tx: RuntimeTransaction): Promise<void>;
+}
+
+export interface ApprovalRecord {
+  bindingId: string;
+  configRevision: string;
+  workItemSourceId: string;
+  workItemProjectKey: string;
+  workItemIid: number;
+  repositoryKey: string;
+}
 
 // Session and transaction advisory locks use the same PostgreSQL key space.
 const runLockKey = "hashtextextended(($1::uuid)::text, 52499714)";
@@ -168,7 +199,6 @@ export type ActiveRevisionChange = (
 export class RuntimeStore implements RevisionPointerStore {
   constructor(
     private readonly pool: Pool,
-    /** Task 4 can revoke approvals for disabled or repointed bindings before the pointer commits. */
     private readonly onActiveRevisionChange?: ActiveRevisionChange,
   ) {}
 
@@ -184,7 +214,7 @@ export class RuntimeStore implements RevisionPointerStore {
     return result.rows[0].revision;
   }
 
-  async compareAndSetActiveRevision(expected: string | null, revision: string): Promise<boolean> {
+  async compareAndSetActiveRevision(expected: string | null, revision: string, onChange?: ActiveRevisionChange): Promise<boolean> {
     if (!COMMIT_SHA.test(revision) || (expected !== null && !COMMIT_SHA.test(expected))) {
       throw new Error("The revision pointer requires full Git commit SHAs.");
     }
@@ -196,7 +226,10 @@ export class RuntimeStore implements RevisionPointerStore {
         RETURNING revision
       `, [expected, revision]);
       if (rows.length === 0) return false;
-      if (expected !== revision) await this.onActiveRevisionChange?.(tx, expected, revision);
+      if (expected !== revision) {
+        await onChange?.(tx, expected, revision);
+        if (this.onActiveRevisionChange !== onChange) await this.onActiveRevisionChange?.(tx, expected, revision);
+      }
       return true;
     });
   }
@@ -249,6 +282,12 @@ export class RuntimeStore implements RevisionPointerStore {
          repository_source_id, repository_key, review_iid, comment_subject, note_id, action, not_before)
       SELECT $1, id, config_revision, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
       FROM autoworker.deliveries WHERE id = $2 AND state = 'pending'
+        AND ($3::uuid IS NULL OR EXISTS (
+          SELECT 1 FROM autoworker.approval_generations a
+          WHERE a.id = $3 AND a.revoked_at IS NULL
+            AND a.work_item_project_key = $6 AND a.work_item_iid = $7 AND a.repository_key = $9
+            AND ($13 <> 'implement' OR (a.binding_id = $4 AND a.work_item_source_id = $5))
+        ))
       RETURNING ${jobColumns}
     `, [
       randomUUID(), deliveryId, input.approvalId ?? null, input.bindingId, input.workItemSourceId,
@@ -256,7 +295,7 @@ export class RuntimeStore implements RevisionPointerStore {
       input.reviewIid ?? null, input.comment?.subject ?? null, input.comment?.noteId ?? null, input.action, input.notBefore,
     ]);
     const row = result.rows[0];
-    if (!row) throw new Error("Cannot create a job for a missing or terminal delivery.");
+    if (!row) throw new Error("The delivery is not pending or its approval does not match the job.");
     return jobRecord(row);
   }
 
@@ -266,11 +305,37 @@ export class RuntimeStore implements RevisionPointerStore {
     return result.rows[0] ? jobRecord(result.rows[0]) : null;
   }
 
+  async getApproval(id: string, tx: RuntimeTransaction): Promise<ApprovalRecord | null> {
+    const { rows: [row] } = await tx.executeSql<Omit<ApprovalRecord, "workItemIid"> & { workItemIid: string }>(`
+      SELECT binding_id AS "bindingId", config_revision AS "configRevision",
+             work_item_source_id AS "workItemSourceId", work_item_project_key AS "workItemProjectKey",
+             work_item_iid::text AS "workItemIid", repository_key AS "repositoryKey"
+      FROM autoworker.approval_generations WHERE id = $1 AND revoked_at IS NULL
+    `, [id]);
+    return row ? { ...row, workItemIid: providerId(row.workItemIid) } : null;
+  }
+
+  /** Call in the lease transaction after locking the pg-boss attempt row. */
+  async claimRun(tx: RuntimeTransaction, id: string): Promise<string | null> {
+    const attemptId = randomUUID();
+    const claimed = await tx.executeSql(`
+      UPDATE autoworker.jobs
+      SET attempt_id = $2,
+          started_at = CASE WHEN state IN ('cancel_requested', 'publishing') THEN started_at ELSE clock_timestamp() END,
+          runner_stopped_at = CASE WHEN state IN ('cancel_requested', 'publishing') THEN runner_stopped_at END,
+          state = CASE WHEN state IN ('waiting', 'running') THEN 'running' ELSE state END
+      WHERE id = $1 AND state IN ('waiting', 'running', 'publishing', 'cancel_requested')
+        AND (state = 'cancel_requested' OR not_before <= clock_timestamp())
+      RETURNING id
+    `, [id, attemptId]);
+    return claimed.rows.length ? attemptId : null;
+  }
+
   /**
-   * Reserve this run across the whole handler, including abort cleanup. Use a
-   * session lock so work can persist state in short transactions on other connections.
+   * Reserve the run across the whole handler and abort cleanup. Short fenced
+   * transactions share the connection that owns the session advisory lock.
    */
-  async withRunLease<T>(id: string, run: (signal: AbortSignal) => Promise<T>): Promise<RunLeaseResult<T>> {
+  async withRunLease<T>(id: string, run: (lease: RunLease) => Promise<T>): Promise<RunLeaseResult<T>> {
     const client = await this.pool.connect();
     const controller = new AbortController();
     const sessionLost = new Error("The runtime run lease session was lost.");
@@ -278,7 +343,28 @@ export class RuntimeStore implements RevisionPointerStore {
     client.on("error", abort);
     client.on("end", abort);
     let acquired = false;
+    let closed = false;
     let discard: Error | undefined;
+    let pending = Promise.resolve();
+    const lease: RunLease = {
+      signal: controller.signal,
+      transaction<T>(action: (tx: RuntimeTransaction) => Promise<T>): Promise<T> {
+        const result = pending.then(() => {
+          controller.signal.throwIfAborted();
+          if (closed) throw sessionLost;
+          return transactionOn(client, async tx => {
+            const value = await action(tx);
+            controller.signal.throwIfAborted();
+            return value;
+          }, error => {
+            discard = error;
+            abort();
+          });
+        });
+        pending = result.then(() => {}, () => {});
+        return result;
+      },
+    };
     try {
       const { rows } = await client.query<{ locked: boolean }>(
         `SELECT pg_try_advisory_lock(${runLockKey}) AS locked`, [id],
@@ -286,13 +372,15 @@ export class RuntimeStore implements RevisionPointerStore {
       acquired = rows[0]?.locked === true;
       if (!acquired) return { acquired: false };
       controller.signal.throwIfAborted();
-      const value = await run(controller.signal);
+      const value = await run(lease);
       controller.signal.throwIfAborted();
       return { acquired: true, value };
     } catch (error) {
       if (!acquired) discard = sessionLost;
       throw error;
     } finally {
+      closed = true;
+      await pending;
       if (acquired && !controller.signal.aborted) {
         try {
           const { rows } = await client.query<{ unlocked: boolean }>(
