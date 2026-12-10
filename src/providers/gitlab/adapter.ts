@@ -67,11 +67,14 @@ function noteFrom(source: SourceConfig, value: unknown): ThreadNote {
   if (!positiveId(note.id) || !positiveId(author.id) || typeof note.body !== "string") {
     throw new Error("GitLab returned an invalid discussion note.");
   }
+  const created = typeof note.created_at === "string" ? Date.parse(note.created_at) : NaN;
+  const updated = typeof note.updated_at === "string" ? Date.parse(note.updated_at) : NaN;
   return {
     id: note.id,
     author: { sourceId: source.id, userId: author.id, username: typeof author.username === "string" ? author.username : undefined },
     body: note.body,
     system: note.system === true,
+    edited: updated > created,
     position: record(note.position),
   };
 }
@@ -178,6 +181,7 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     const collection = subject.kind === "review" ? "merge_requests" : "issues";
     const path = `${api.projectPath}/${collection}/${subject.iid}`;
     let original: { thread: ReviewThread; note: ThreadNote } | undefined;
+    let existing: ThreadNote | undefined;
     const marker = operation.kind === "load" ? undefined : `<!-- autoworker:${operation.marker} -->`;
     if (operation.kind !== "load" && !/^[a-zA-Z0-9_:-]{1,128}$/u.test(operation.marker)) {
       throw new Error("Invalid Autoworker reply marker.");
@@ -191,13 +195,15 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
             original = { thread, note };
           }
           if (marker && !note.system && note.author.userId === source.policy.botUserId && note.body.split(/\r?\n/u).includes(marker)) {
-            return { kind: "reply", note, existing: true };
+            if (existing && existing.id !== note.id) throw new Error("Multiple GitLab notes match the reply marker.");
+            existing = note;
           }
         }
       }
     }
+    if (existing) return { kind: "reply", note: existing, existing: true };
     if (operation.kind === "find_reply") return { kind: "reply_not_found" };
-    if (operation.kind === "load" || !original) throw new Error("The original GitLab discussion note was not found.");
+    if (operation.kind === "load" || !original) return { kind: "thread_not_found" };
 
     await this.requireBotIdentity(api, source);
     const notesPath = original.thread.individualNote ? `${path}/notes` : `${path}/discussions/${original.thread.id}/notes`;

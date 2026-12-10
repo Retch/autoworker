@@ -1,17 +1,15 @@
-import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
+import { resolveConfig } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
-import type { InboxDelivery, RuntimeStore, RuntimeTransaction } from "../db/store.js";
-import type { NormalizedEvent } from "../providers/contracts.js";
+import type { RuntimeStore } from "../db/store.js";
 import type { ProviderRegistry } from "../providers/registry.js";
-import type { EventDisposition, EventHandler, RuntimeQueue } from "../queue/pg-boss.js";
+import type { EventHandler, RuntimeQueue } from "../queue/pg-boss.js";
 import { loadAcceptedEvent } from "../webhooks/accept.js";
 import {
   applyRevocation, approvalScope, beginApprovalObservation, bindingDeliveryIsCurrent, deliveryIsCurrent,
   findApproval, grantApproval, liveApproval, lockApprovalItem,
 } from "./approval.js";
 import { compatibleBinding, routeEvent } from "./route.js";
-
-type CommentEvent = Extract<NormalizedEvent, { comment: unknown }>;
+import { enqueueReviewTask } from "./review.js";
 
 interface EventDependencies {
   config: ConfigRepository;
@@ -19,9 +17,6 @@ interface EventDependencies {
   store: RuntimeStore;
   queue: RuntimeQueue;
   now?: () => Date;
-  onComment?: (
-    tx: RuntimeTransaction, delivery: InboxDelivery, binding: ResolvedBinding, event: CommentEvent, signal: AbortSignal,
-  ) => Promise<EventDisposition>;
 }
 
 export function createEventHandler(deps: EventDependencies): EventHandler {
@@ -40,8 +35,7 @@ export function createEventHandler(deps: EventDependencies): EventHandler {
     }
 
     if ("comment" in event) {
-      if (deps.onComment) return deps.onComment(tx, delivery, binding, event, signal);
-      return { state: "ignored", reasonCode: "COMMENT_ACTION_UNAVAILABLE" };
+      return enqueueReviewTask(deps, tx, delivery, binding, event, config, current, signal);
     }
 
     const source = binding.workItems;

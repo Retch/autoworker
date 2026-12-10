@@ -5,6 +5,8 @@ import { inTransaction } from "./store.js";
 const migrations = [
   { version: 1, file: new URL("../../db/migrations/001_runtime.sql", import.meta.url) },
   { version: 2, file: new URL("../../db/migrations/002_approval_fences.sql", import.meta.url) },
+  { version: 3, file: new URL("../../db/migrations/003_publication_recovery.sql", import.meta.url) },
+  { version: 4, file: new URL("../../db/migrations/004_comment_jobs.sql", import.meta.url) },
 ];
 
 /** Call from the deployment's migration owner before serving requests or registering consumers. */

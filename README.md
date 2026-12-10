@@ -30,9 +30,9 @@ instance.
 - **Task 10 worker:** Construct the registry with
   `createProviderRegistry({ trust, readSecret })`. The client checks the map
   before looking up or sending the PAT, including for previously accepted
-  revisions. The dispatcher can use `createProviderRegistry()` for webhook
-  verification without bot PAT access. Task 6's Git integration must scope its
-  credential helper to the returned remote URL and disable redirects.
+  revisions. Webhook verification itself needs only the configured webhook
+  secret; the dispatcher event consumer also needs trusted provider read
+  access for approvals and comment verification.
 - **GitLab permissions:** Use `api` for a classic PAT. Fine-grained PATs need
   `User: Read` for `GET /user` so Autoworker can verify the configured bot.
   Also grant the project-scoped permissions needed by the configured workflow:
@@ -42,17 +42,21 @@ instance.
 
 ### Run reconciliation
 
-After runtime and pg-boss migrations, register the coding worker with
-`registerRunConsumer(store, handle)`. The consumer holds a PostgreSQL session
-lease until the handler and its cancellation cleanup return. Size the runtime
-pool to leave connections available for state writes while the lease is held,
-and connect directly to PostgreSQL or through session pooling. The worker must
-honor the supplied abort signal and record publication intent before writing.
+After runtime and pg-boss migrations, start exactly one worker service with
+`worker.register(queue)` and its existing worker-owned persistent volume. The
+runtime database is bound to that volume's identity. Replace the whole worker
+container on restart and remount the same volume; a new empty volume cannot
+recover prepared writes. Use a direct PostgreSQL connection or session-affine
+pooling and leave connections available alongside the run and repository leases.
 
-Task 10 should schedule `reconcileRuns(store, cursor)` on the dispatcher after
-queue setup and periodically thereafter. Follow `nextCursor` until absent,
-even on pages with no repairs, and restart from the beginning next time. The
-sweep skips live leases and created, retrying, or active pg-boss jobs. Missing
-or terminal queue records settle stranded runtime jobs. Publication intent
-and confirmed effects remain available when a job moves to `needs_attention`;
-ordinary history retention excludes that state until it is resolved.
+Schedule `worker.reconcile(queue, cursor)` in the credentialed worker. Follow
+`nextCursor` until absent, even on pages with no repairs, then call
+`worker.cleanupWorktrees()`. The sweep skips live leases and queue claims
+that can still be retried. It checks GitLab for effects left by expired or
+settled jobs without dispatching more writes. The dispatcher can sweep pending
+webhook events independently.
+
+A `needs_attention` job with an unresolved dispatch retains its publication
+record and blocks other runs for the same repository. See
+[worker boundaries](docs/operations/worker-boundaries.md) for what to inspect
+before resolving one.

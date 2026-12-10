@@ -86,7 +86,8 @@ export interface NewJob {
   repositorySourceId: string;
   repositoryKey: string;
   reviewIid?: number;
-  comment?: { subject: "work_item" | "review"; noteId: number };
+  comment?: { subject: "work_item" | "review"; noteId: number; actorId: number; bodySha: string };
+  replyTemplate?: "approval_required";
   action: "implement" | "follow_up" | "reply" | "clarify";
   notBefore: Date;
 }
@@ -97,6 +98,7 @@ export type JobState =
 
 type TerminalRunQueueState = "cancelled" | "completed" | "failed" | "missing";
 type RunLeaseResult<T> = { acquired: false } | { acquired: true; value: T };
+export type SettledPublicationHandler = (tx: RuntimeTransaction, job: JobRecord) => Promise<void>;
 
 export interface RunLease {
   signal: AbortSignal;
@@ -108,6 +110,8 @@ export interface AttemptRef extends RunLease {
   attemptId: string;
   /** Recheck pg-boss within the current lease transaction, including expiry. */
   assertQueueClaim(tx: RuntimeTransaction): Promise<void>;
+  /** Job and repository lease still held; only for recording observations or finishing after queue expiry. */
+  settlementTransaction<T>(action: (tx: RuntimeTransaction) => Promise<T>): Promise<T>;
 }
 
 export interface ApprovalRecord {
@@ -121,8 +125,9 @@ export interface ApprovalRecord {
 
 // Session and transaction advisory locks use the same PostgreSQL key space.
 const runLockKey = "hashtextextended(($1::uuid)::text, 52499714)";
+const repositoryLockKey = "hashtextextended($1::text, 52499716)";
 
-export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "comment"> {
+export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "comment" | "replyTemplate"> {
   id: string;
   configRevision: string;
   deliveryId: string | null;
@@ -130,10 +135,14 @@ export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "co
   reviewIid: number | null;
   commentSubject: "work_item" | "review" | null;
   noteId: number | null;
+  commentActorId: number | null;
+  commentBodySha: string | null;
+  replyTemplate: "approval_required" | null;
   state: JobState;
   reasonCode: string | null;
   attemptId: string | null;
   startedAt: Date | null;
+  runnerStartedAt: Date | null;
   cancelRequestedAt: Date | null;
   runnerStoppedAt: Date | null;
   completedSteps: string[];
@@ -142,10 +151,11 @@ export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "co
   terminalAt: Date | null;
 }
 
-interface JobRow extends Omit<JobRecord, "workItemIid" | "reviewIid" | "noteId"> {
+interface JobRow extends Omit<JobRecord, "workItemIid" | "reviewIid" | "noteId" | "commentActorId"> {
   workItemIid: string;
   reviewIid: string | null;
   noteId: string | null;
+  commentActorId: string | null;
 }
 
 const jobColumns = `
@@ -155,8 +165,9 @@ const jobColumns = `
   work_item_iid::text AS "workItemIid", repository_source_id AS "repositorySourceId",
   repository_key AS "repositoryKey", review_iid::text AS "reviewIid",
   comment_subject AS "commentSubject", note_id::text AS "noteId", action,
+  comment_actor_id::text AS "commentActorId", comment_body_sha AS "commentBodySha", reply_template AS "replyTemplate",
   not_before AS "notBefore", state, reason_code AS "reasonCode", attempt_id AS "attemptId",
-  started_at AS "startedAt", cancel_requested_at AS "cancelRequestedAt",
+  started_at AS "startedAt", runner_started_at AS "runnerStartedAt", cancel_requested_at AS "cancelRequestedAt",
   runner_stopped_at AS "runnerStoppedAt", completed_steps AS "completedSteps",
   check_result AS "checkResult", created_at AS "createdAt", terminal_at AS "terminalAt"
 `;
@@ -173,6 +184,7 @@ function jobRecord(row: JobRow): JobRecord {
     workItemIid: providerId(row.workItemIid),
     reviewIid: row.reviewIid === null ? null : providerId(row.reviewIid),
     noteId: row.noteId === null ? null : providerId(row.noteId),
+    commentActorId: row.commentActorId === null ? null : providerId(row.commentActorId),
   };
 }
 
@@ -204,6 +216,15 @@ export class RuntimeStore implements RevisionPointerStore {
 
   transaction<T>(action: (tx: RuntimeTransaction) => Promise<T>): Promise<T> {
     return inTransaction(this.pool, action);
+  }
+
+  /** One persistent worker volume is bound to this runtime database. Never rebind implicitly. */
+  async bindWorkerVolume(id: string): Promise<void> {
+    await this.transaction(async tx => {
+      await tx.executeSql("INSERT INTO autoworker.worker_volume (id) VALUES ($1) ON CONFLICT DO NOTHING", [id]);
+      const { rows: [volume] } = await tx.executeSql<{ id: string }>("SELECT id FROM autoworker.worker_volume WHERE singleton");
+      if (volume?.id !== id) throw new Error("This database is bound to a different persistent worker volume.");
+    });
   }
 
   async getActiveRevision(tx?: RuntimeTransaction): Promise<string | null> {
@@ -279,8 +300,9 @@ export class RuntimeStore implements RevisionPointerStore {
       INSERT INTO autoworker.jobs
         (id, delivery_id, config_revision, approval_id, binding_id,
          work_item_source_id, work_item_project_key, work_item_iid,
-         repository_source_id, repository_key, review_iid, comment_subject, note_id, action, not_before)
-      SELECT $1, id, config_revision, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+         repository_source_id, repository_key, review_iid, comment_subject, note_id, action, not_before,
+         comment_actor_id, comment_body_sha, reply_template)
+      SELECT $1, id, config_revision, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
       FROM autoworker.deliveries WHERE id = $2 AND state = 'pending'
         AND ($3::uuid IS NULL OR EXISTS (
           SELECT 1 FROM autoworker.approval_generations a
@@ -293,6 +315,7 @@ export class RuntimeStore implements RevisionPointerStore {
       randomUUID(), deliveryId, input.approvalId ?? null, input.bindingId, input.workItemSourceId,
       input.workItemProjectKey, input.workItemIid, input.repositorySourceId, input.repositoryKey,
       input.reviewIid ?? null, input.comment?.subject ?? null, input.comment?.noteId ?? null, input.action, input.notBefore,
+      input.comment?.actorId ?? null, input.comment?.bodySha ?? null, input.replyTemplate ?? null,
     ]);
     const row = result.rows[0];
     if (!row) throw new Error("The delivery is not pending or its approval does not match the job.");
@@ -319,30 +342,38 @@ export class RuntimeStore implements RevisionPointerStore {
   async claimRun(tx: RuntimeTransaction, id: string): Promise<string | null> {
     const attemptId = randomUUID();
     const claimed = await tx.executeSql(`
-      UPDATE autoworker.jobs
+      UPDATE autoworker.jobs j
       SET attempt_id = $2,
           started_at = CASE WHEN state IN ('cancel_requested', 'publishing') THEN started_at ELSE clock_timestamp() END,
-          runner_stopped_at = CASE WHEN state IN ('cancel_requested', 'publishing') THEN runner_stopped_at END,
+          check_result = CASE WHEN state IN ('cancel_requested', 'publishing') THEN check_result END,
+          completed_steps = CASE WHEN state IN ('cancel_requested', 'publishing') THEN completed_steps ELSE '{}'::text[] END,
           state = CASE WHEN state IN ('waiting', 'running') THEN 'running' ELSE state END
       WHERE id = $1 AND state IN ('waiting', 'running', 'publishing', 'cancel_requested')
         AND (state = 'cancel_requested' OR not_before <= clock_timestamp())
+        AND (state = 'cancel_requested' OR NOT EXISTS (
+          SELECT 1 FROM autoworker.publications p JOIN autoworker.jobs other ON other.id = p.job_id
+          WHERE other.repository_key = j.repository_key AND other.id <> j.id AND p.dispatching IS NOT NULL
+        ))
       RETURNING id
     `, [id, attemptId]);
     return claimed.rows.length ? attemptId : null;
   }
 
   /**
-   * Reserve the run across the whole handler and abort cleanup. Short fenced
-   * transactions share the connection that owns the session advisory lock.
+   * Reserve the job and, for consumers, the repository across the handler and
+   * abort cleanup. Settlement transactions share the session owning the locks.
    */
-  async withRunLease<T>(id: string, run: (lease: RunLease) => Promise<T>): Promise<RunLeaseResult<T>> {
+  async withRunLease<T>(id: string, run: (lease: RunLease) => Promise<T>, repositoryKey?: string): Promise<RunLeaseResult<T>> {
     const client = await this.pool.connect();
     const controller = new AbortController();
     const sessionLost = new Error("The runtime run lease session was lost.");
     const abort = () => controller.abort(sessionLost);
     client.on("error", abort);
     client.on("end", abort);
-    let acquired = false;
+    const locks = repositoryKey
+      ? [{ key: repositoryLockKey, value: repositoryKey }, { key: runLockKey, value: id }]
+      : [{ key: runLockKey, value: id }];
+    const acquired: typeof locks = [];
     let closed = false;
     let discard: Error | undefined;
     let pending = Promise.resolve();
@@ -366,25 +397,28 @@ export class RuntimeStore implements RevisionPointerStore {
       },
     };
     try {
-      const { rows } = await client.query<{ locked: boolean }>(
-        `SELECT pg_try_advisory_lock(${runLockKey}) AS locked`, [id],
-      );
-      acquired = rows[0]?.locked === true;
-      if (!acquired) return { acquired: false };
+      for (const lock of locks) {
+        const { rows } = await client.query<{ locked: boolean }>(
+          `SELECT pg_try_advisory_lock(${lock.key}) AS locked`, [lock.value],
+        );
+        if (!rows[0]?.locked) return { acquired: false };
+        acquired.push(lock);
+      }
       controller.signal.throwIfAborted();
       const value = await run(lease);
       controller.signal.throwIfAborted();
       return { acquired: true, value };
     } catch (error) {
-      if (!acquired) discard = sessionLost;
+      if (acquired.length !== locks.length) discard = sessionLost;
       throw error;
     } finally {
       closed = true;
       await pending;
-      if (acquired && !controller.signal.aborted) {
+      for (const lock of acquired.reverse()) {
+        if (controller.signal.aborted) break;
         try {
           const { rows } = await client.query<{ unlocked: boolean }>(
-            `SELECT pg_advisory_unlock(${runLockKey}) AS unlocked`, [id],
+            `SELECT pg_advisory_unlock(${lock.key}) AS unlocked`, [lock.value],
           );
           if (!rows[0]?.unlocked) discard = sessionLost;
         } catch {
@@ -409,19 +443,26 @@ export class RuntimeStore implements RevisionPointerStore {
   async reconcileRun(
     id: string,
     inspectQueue: (tx: RuntimeTransaction) => Promise<TerminalRunQueueState | null>,
+    reconcilePublication?: SettledPublicationHandler,
   ): Promise<boolean> {
     return this.transaction(async tx => {
+      const { rows: [candidate] } = await tx.executeSql<{ repositoryKey: string }>(`
+        SELECT repository_key AS "repositoryKey" FROM autoworker.jobs WHERE id = $1 AND terminal_at IS NULL
+      `, [id]);
+      if (!candidate) return false;
+      const repositoryLease = await tx.executeSql<{ locked: boolean }>(
+        `SELECT pg_try_advisory_xact_lock(${repositoryLockKey}) AS locked`, [candidate.repositoryKey],
+      );
+      if (!repositoryLease.rows[0]?.locked) return false;
       const lease = await tx.executeSql<{ locked: boolean }>(
         `SELECT pg_try_advisory_xact_lock(${runLockKey}) AS locked`, [id],
       );
       if (!lease.rows[0]?.locked) return false;
       const { rows: [job] } = await tx.executeSql<{
         state: JobState;
-        hadAttempt: boolean;
-        runnerStopped: boolean;
+         runnerStopUnconfirmed: boolean;
       }>(`
-        SELECT state, (attempt_id IS NOT NULL OR started_at IS NOT NULL) AS "hadAttempt",
-               runner_stopped_at IS NOT NULL AS "runnerStopped"
+         SELECT state, (runner_started_at IS NOT NULL AND runner_stopped_at IS NULL) AS "runnerStopUnconfirmed"
         FROM autoworker.jobs
         WHERE id = $1 AND terminal_at IS NULL
         FOR UPDATE SKIP LOCKED
@@ -431,20 +472,31 @@ export class RuntimeStore implements RevisionPointerStore {
       if (!queueState) return false;
 
       const publication = await tx.executeSql("SELECT job_id FROM autoworker.publications WHERE job_id = $1", [id]);
+      if (publication.rows.length) {
+        if (!reconcilePublication) return false;
+        const current = await this.getJob(id, tx);
+        if (!current) return false;
+        await reconcilePublication(tx, current);
+        return true;
+      }
       let state: "needs_attention" | "cancelled" | "failed";
       let reason: string;
-      if (job.state === "publishing" || publication.rows.length > 0) {
+      if (job.state === "publishing") {
         state = "needs_attention";
         reason = "PUBLICATION_RECONCILIATION_REQUIRED";
       } else if (job.state === "cancel_requested") {
-        state = job.runnerStopped || !job.hadAttempt ? "cancelled" : "needs_attention";
+        state = job.runnerStopUnconfirmed ? "needs_attention" : "cancelled";
         reason = state === "cancelled" ? "RUN_CANCELLED" : "RUNNER_STOP_UNCONFIRMED";
       } else if (queueState === "completed") {
         state = "needs_attention";
         reason = "RUN_QUEUE_COMPLETED_WITHOUT_OUTCOME";
       } else {
-        state = "failed";
-        reason = `RUN_QUEUE_${queueState.toUpperCase()}`;
+        const blocked = await tx.executeSql(`
+          SELECT 1 FROM autoworker.publications p JOIN autoworker.jobs j ON j.id = p.job_id
+          WHERE j.repository_key = $1 AND p.dispatching IS NOT NULL LIMIT 1
+        `, [candidate.repositoryKey]);
+        state = blocked.rows.length ? "needs_attention" : "failed";
+        reason = blocked.rows.length ? "REPOSITORY_WRITE_UNRESOLVED" : `RUN_QUEUE_${queueState.toUpperCase()}`;
       }
       await tx.executeSql(`
         UPDATE autoworker.jobs

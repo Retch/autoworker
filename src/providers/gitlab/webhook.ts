@@ -145,7 +145,9 @@ export function normalizeEvent(source: SourceConfig, payload: Payload): Normaliz
   }
   if (!positiveId(userId)) throw new DeliveryError("INVALID_DELIVERY");
   const project = { sourceId: source.id, projectId: source.projectId };
-  const occurredAt = attributes.actioned_at ?? attributes.updated_at ?? attributes.created_at;
+  const occurredAt = type
+    ? attributes.actioned_at ?? attributes.updated_at ?? attributes.created_at
+    : attributes.created_at;
   const base = {
     ...project,
     actor: { sourceId: source.id, userId, username: typeof user?.username === "string" ? user.username : undefined },

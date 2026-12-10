@@ -118,6 +118,7 @@ export interface ThreadNote {
   author: ActorRef;
   body: string;
   system: boolean;
+  edited?: boolean;
   position?: Payload;
 }
 
@@ -135,6 +136,7 @@ export type ThreadOperation =
 
 export type ThreadResult =
   | { kind: "thread"; thread: ReviewThread; note: ThreadNote }
+  | { kind: "thread_not_found" }
   | { kind: "reply"; note: ThreadNote; existing: boolean }
   | { kind: "reply_not_found" };
 

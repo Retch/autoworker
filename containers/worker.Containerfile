@@ -30,6 +30,7 @@ USER 0:0
 RUN chown -R 0:0 /opt/autoworker/npm-seed && chmod 0755 /opt/autoworker/npm-seed
 COPY --from=launcher --chmod=0755 /build/agent-supervisor /usr/local/libexec/autoworker-agent-supervisor
 COPY --chmod=0755 src/runner/git-credential.mjs /usr/local/libexec/autoworker-git-credential
+COPY --chmod=0755 containers/git-hooks/pre-push /usr/local/libexec/autoworker-hooks/pre-push
 WORKDIR /opt/autoworker/app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev

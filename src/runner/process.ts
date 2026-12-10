@@ -20,7 +20,26 @@ export class RunnerError extends Error {
   constructor(readonly code: string) { super(code); }
 }
 
+let cleanupUnconfirmed = false;
+
+export function assertRunnerAvailable(): void {
+  if (cleanupUnconfirmed) throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
+}
+
+export function spawnUnprivileged(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
+  assertRunnerAvailable();
+  const child = spawn("/usr/local/libexec/autoworker-agent-supervisor", ["/usr/bin/setpriv",
+    `--reuid=${ACP_UID}`, `--regid=${ACP_GID}`, "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+    "--bounding-set=-all", "--no-new-privs", "--", command, ...args,
+  ], {
+    cwd, detached: true, shell: false, stdio: ["pipe", "pipe", "pipe", "pipe"], env,
+  }) as ChildProcessWithoutNullStreams;
+  child.stdio[3]?.on("error", () => child.stdio[3]?.destroy());
+  return child;
+}
+
 export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
+  assertRunnerAvailable();
   const { runner, skills, worktree } = request;
   const args = ["--yes", pinnedPackage, "--", "opencode", "acp"];
   if (runner.command !== "npx" || runner.transport !== "acp-stdio" ||
@@ -112,35 +131,25 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
   }), { flag: "wx", mode: 0o444 });
   await chmod(managed, 0o555);
   signal.throwIfAborted();
-  const subprocess = spawn("/usr/local/libexec/autoworker-agent-supervisor", ["/usr/bin/setpriv",
-    `--reuid=${ACP_UID}`, `--regid=${ACP_GID}`, "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
-    "--bounding-set=-all", "--no-new-privs", "--", "/usr/bin/npx", ...args,
-  ], {
-    cwd: worktree.path,
-    detached: true,
-    shell: false,
-    stdio: ["pipe", "pipe", "pipe", "pipe"],
-    env: {
-      PATH: "/usr/bin:/bin",
-      HOME: home,
-      USER: "autoworker-acp",
-      XDG_CONFIG_HOME: configHome,
-      XDG_DATA_HOME: join(home, "data"),
-      XDG_CACHE_HOME: join(home, "cache"),
-      XDG_STATE_HOME: join(home, "state"),
-      TMPDIR: tmp,
-      LANG: "C.UTF-8",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_TERMINAL_PROMPT: "0",
-      npm_config_cache: cache,
-      npm_config_offline: "true",
-      npm_config_userconfig: "/dev/null",
-      npm_config_globalconfig: "/dev/null",
-      [keyName]: request.modelApiKey,
-    },
-  }) as ChildProcessWithoutNullStreams;
-  subprocess.stdio[3]?.on("error", () => subprocess.stdio[3]?.destroy());
+  const subprocess = spawnUnprivileged("/usr/bin/npx", args, worktree.path, {
+    PATH: "/usr/bin:/bin",
+    HOME: home,
+    USER: "autoworker-acp",
+    XDG_CONFIG_HOME: configHome,
+    XDG_DATA_HOME: join(home, "data"),
+    XDG_CACHE_HOME: join(home, "cache"),
+    XDG_STATE_HOME: join(home, "state"),
+    TMPDIR: tmp,
+    LANG: "C.UTF-8",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    npm_config_cache: cache,
+    npm_config_offline: "true",
+    npm_config_userconfig: "/dev/null",
+    npm_config_globalconfig: "/dev/null",
+    [keyName]: request.modelApiKey,
+  });
   return { subprocess, managed, required };
 }
 
@@ -160,6 +169,9 @@ export async function stopAgent(child: ChildProcessWithoutNullStreams): Promise<
     });
     if (await Promise.race([exited, delay(3_000, false, { signal: timeout.signal })])) return;
     throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
+  } catch (error) {
+    cleanupUnconfirmed = true;
+    throw error;
   } finally {
     timeout.abort();
     if (onExit) child.off("exit", onExit);

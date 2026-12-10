@@ -42,21 +42,23 @@ pinned package are pending runtime verification.
 ## Task 7 and Task 8 integration
 
 - Construct `RuntimeQueue` with the same database schema as pg-boss (default
-  `pgboss`). The run consumer takes the session advisory lease, locks the active
-  pg-boss row, and claims the application attempt on that same database
-  connection. Use a direct PostgreSQL connection or session-affine pooling for
-  that lease. Use `attempt.ownership` for `RunControl` and for attempt-owned
-  publication state transitions. Recheck the attempt ID while updating rows.
+  `pgboss`). The run consumer acquires repository and job session leases, locks
+  the active pg-boss row, and claims the application attempt on that same
+  connection. Queue expiry does not release the session leases; settlement
+  can still record proved effects and runner shutdown. A durable armed effect
+  also blocks other claims for its repository if the original worker dies.
+  Use a direct PostgreSQL connection or session-affine pooling. Use
+  `attempt.ownership` for `RunControl` and attempt-owned transitions, and
+  recheck the attempt ID when recording effects or outcomes.
   Do not force-restore active Autoworker jobs through pg-boss administration.
 - Use `assertWriteAllowed` for admission and polling. Commit publication intent
   first, then use `guardedDispatch` for every push, draft creation, and reply.
-  Prepare remote refs, Git credentials, and request data before entering the
-  callback. The callback must start `fetch` or spawn Git synchronously before
-  its first `await`. The guard holds the queue claim, active configuration,
-  item, and job locks through that call and releases them before waiting for
-  the remote response. The GitLab mutation adapter requires this dispatch
-  callback. A submitted request can outlive cancellation or connection loss;
-  reconcile from committed intent before retrying.
+  Prepare remote refs, Git credentials, artifacts, and request data before
+  entering the callback. After the live approval read, recheck the relevant
+  note, review and branch, then commit the armed effect before the final
+  database fence. The callback starts `fetch` or spawns Git synchronously.
+  The queue and application row locks release before waiting for the remote
+  response; the repository session lease remains held.
 - For a review fix, enqueue the matched comment binding as `NewJob.bindingId`
   and pass the live implementation generation as `NewJob.approvalId`. Use
   `approvalScope` and `findApproval` on the linked implementation binding
@@ -67,3 +69,71 @@ pinned package are pending runtime verification.
 - Provider event timestamps are compared with the database activation fence.
   After a binding is invalidated, events with unknown occurrence time cannot
   authorize jobs for it. Keep GitLab and PostgreSQL clocks synchronized.
+- The worker uses one ordinary HTTPS Git push per branch update. The
+  image-installed, root-owned `pre-push` hook compares the receive-pack
+  advertisement with the intended old SHA (or requires a nonexistent ref).
+  Git also uses that advertised old SHA in the server-side ref update. A
+  fast-forward from an unexpected rewind, or a new ref after an unexpected
+  deletion, is therefore rejected. The hook records its own proven
+  pre-submission head rejection in a worker-owned file; recovery reports that
+  conflict without treating it as an unknown push. The worktree cannot
+  configure or replace the hook.
+- Freeze the candidate before running checks. Launch the configured argv in
+  the private PID namespace as UID/GID 12001, without the model key, GitLab PAT,
+  or database credentials. After ACP namespace teardown, erase its home and
+  managed configuration before creating a fresh check home and XDG paths.
+  Checks run from a clean checkout of the candidate; the old checkout is
+  inaccessible to their UID, and changes made by the check are not published.
+- An armed write whose response was lost is never replayed just because a read
+  finds no effect. Check the authoritative branch, matching bot MR, or
+  bot-authored reply marker. Persist anything observed even if cancellation
+  is pending. When either draft creation or recovery finds a matching MR at
+  a different head than the confirmed push, record its IID and observed head,
+  report `DRAFT_HEAD_CHANGED`, and leave the MR unlinked. GitLab has no atomic
+  operation spanning approval, MR state, note state, and Git ref state.
+  State can change between the late preflight and request handling; only the
+  Git ref update has an exact old-OID comparison at the server. An unprovable
+  submitted result remains `needs_attention` and keeps the repository fenced.
+- Pin a checked candidate under a private per-job Git ref and store reply
+  content in a worker-owned artifact on the same volume before committing
+  intent. If a necessary local artifact cannot be read before dispatch, report
+  its absence separately. A stopped attempt with no armed write has no unknown
+  remote effect. Report an unconfirmed runner shutdown separately from either.
+- Mention commands start with `@autoworker explain` or `@autoworker fix`.
+  Unadorned comments are evaluated only on linked bot MRs. The event consumer
+  and worker check the current note author and body; edited notes do not grant
+  consent. Replies use the original discussion when available.
+
+## CLI and deployment handoff
+
+- The migration owner applies `migrateRuntime`, including migrations 003 and
+  004, and configures the pg-boss queues before registering consumers.
+  Register `createEventHandler` with `registerEventConsumer`, along with
+  `registerFailedEventConsumer`. The dispatcher needs provider read access
+  for approval and comment verification.
+- Construct `RunWorker` with `RuntimeStore`, `ConfigRepository`,
+  `ProviderRegistry`, a worker-owned persistent runtime directory, and a
+  selected-provider model key resolver. Run one worker service with a private,
+  root-owned named local volume mounted at the same path on replacement.
+  `worker.register(queue)` acquires a process-lifetime Linux `flock` on that
+  volume and binds its ID to the runtime database before registering the
+  consumer. Keep `/usr/bin/flock` in the worker image. Replace the whole
+  container and reuse the volume. Do not copy the volume identity into another
+  volume, delete the files used for ownership, or run Compose and Quadlet
+  against the same deployment. Leave database connections available alongside
+  the run lease.
+- Sweep `worker.reconcile(queue, cursor)` through its final page periodically.
+  It reads remote state for publications whose queue jobs can no longer be
+  claimed and never dispatches new writes. Then call
+  `worker.cleanupWorktrees()` to clear settled job directories. Keep pending
+  job artifacts across restarts. Stop or restart the container if runner
+  cleanup is unconfirmed; only the replacement process should clean its files.
+- The CLI can call `RunControl.requestCancellation` and combine
+  `RuntimeStore.getJob` with `readPublication` in a store transaction. Show
+  cancellation and runner start/stop timestamps, check result, completed
+  steps, recorded push and observed MR SHAs, review/reply IDs, and any
+  unresolved dispatch separately. Retain `needs_attention` records for
+  operator reconciliation. An unresolved terminal dispatch is a stop for
+  that repository: verify its effect in GitLab before clearing the fence
+  through an authorized administrative repair. Do not force-restore its
+  pg-boss job or delete its intent to make the queue move.

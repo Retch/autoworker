@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
+import { resolveConfig, type ResolvedBinding, type ResolvedConfig } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import type { PilotLimits } from "../config/schema.js";
+import { findWorkLink } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
 import type { DispatchWrite, WorkItemRef } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
@@ -27,7 +28,7 @@ export interface WritePermit {
 
 type DenialCode =
   | "STALE_ATTEMPT" | "RUN_CANCELLED" | "BINDING_CHANGED" | "APPROVAL_REVOKED"
-  | "APPROVAL_CHECK_UNAVAILABLE" | "ACTION_NOT_PERMITTED";
+  | "APPROVAL_CHECK_UNAVAILABLE" | "ACTION_NOT_PERMITTED" | "ACTIVE_REVISION_MOVED";
 
 export class WriteDenied extends Error {
   constructor(readonly code: DenialCode) {
@@ -55,15 +56,22 @@ export class RunControl {
     return result.rows.length === 1;
   }
 
-  /** Only after the runner and descendants have stopped. Publication intent is left to recovery. */
+  /** Commit the possibility of a live child before launching it. */
+  async recordRunnerStarting(attempt: AttemptRef): Promise<void> {
+    await attempt.transaction(async tx => {
+      this.checkAttempt(await this.store.getJob(attempt.jobId, tx), attempt);
+      await tx.executeSql(`
+        UPDATE autoworker.jobs SET runner_started_at = clock_timestamp(), runner_stopped_at = NULL
+        WHERE id = $1 AND attempt_id = $2
+      `, [attempt.jobId, attempt.attemptId]);
+    });
+  }
+
+  /** Only after the runner and descendants have stopped. Outcome is finalized separately. */
   async recordRunnerStopped(attempt: AttemptRef): Promise<void> {
-    await attempt.transaction(tx => tx.executeSql(`
-      UPDATE autoworker.jobs j
-      SET runner_stopped_at = COALESCE(runner_stopped_at, clock_timestamp()),
-          state = CASE WHEN state = 'cancel_requested' AND NOT EXISTS
-            (SELECT 1 FROM autoworker.publications p WHERE p.job_id = j.id) THEN 'cancelled' ELSE state END,
-          terminal_at = CASE WHEN state = 'cancel_requested' AND NOT EXISTS
-            (SELECT 1 FROM autoworker.publications p WHERE p.job_id = j.id) THEN clock_timestamp() ELSE terminal_at END
+    await attempt.settlementTransaction(tx => tx.executeSql(`
+      UPDATE autoworker.jobs
+      SET runner_stopped_at = COALESCE(runner_stopped_at, clock_timestamp())
       WHERE id = $1 AND attempt_id = $2 AND terminal_at IS NULL
     `, [attempt.jobId, attempt.attemptId]));
   }
@@ -75,10 +83,14 @@ export class RunControl {
     if (job.state !== "running" && job.state !== "publishing") throw new WriteDenied("STALE_ATTEMPT");
   }
 
-  private async checkLocal(tx: RuntimeTransaction, attempt: AttemptRef, original: ResolvedBinding, originalJob: JobRecord) {
+  private async checkLocal(
+    tx: RuntimeTransaction, attempt: AttemptRef, original: ResolvedBinding, originalJob: JobRecord,
+    load: (revision: string) => Promise<ResolvedConfig>, expectedRevision?: string,
+  ) {
     const revision = await this.store.getActiveRevision(tx);
     if (!revision) throw new WriteDenied("BINDING_CHANGED");
-    const activeConfig = resolveConfig(await this.config.loadConfig(revision));
+    if (expectedRevision && revision !== expectedRevision) throw new WriteDenied("ACTIVE_REVISION_MOVED");
+    const activeConfig = await load(revision);
     const active = activeConfig.bindings.get(original.binding.id);
     if (!compatibleBinding(original, active)) throw new WriteDenied("BINDING_CHANGED");
     const scope = approvalScope(active, originalJob.workItemIid);
@@ -92,11 +104,17 @@ export class RunControl {
       throw new WriteDenied("BINDING_CHANGED");
     }
     const permit: WritePermit = { job, binding: original };
-    if (!job.approvalId) return { permit };
+    if (!job.approvalId) return { permit, revision };
     const approval = await this.store.getApproval(job.approvalId, tx);
     if (!approval) throw new WriteDenied("APPROVAL_REVOKED");
-    const approvalConfig = approval.configRevision === revision ? activeConfig
-      : resolveConfig(await this.config.loadConfig(approval.configRevision));
+    if (job.action === "follow_up") {
+      const link = job.reviewIid && await findWorkLink(tx, job.repositoryKey, { reviewIid: job.reviewIid });
+      if (!link || link.implementationBindingId !== approval.bindingId || link.workItemIid !== job.workItemIid ||
+          link.workItemProjectKey !== job.workItemProjectKey || link.workItemSourceId !== approval.workItemSourceId) {
+        throw new WriteDenied("APPROVAL_REVOKED");
+      }
+    }
+    const approvalConfig = await load(approval.configRevision);
     const originalApproval = approvalConfig.bindings.get(approval.bindingId);
     const activeApproval = activeConfig.bindings.get(approval.bindingId);
     if (!originalApproval?.enabled || originalApproval.workflow.action.type !== "implement" ||
@@ -111,7 +129,7 @@ export class RunControl {
         approval.workItemIid !== approvalItem.workItemIid ||
         approval.repositoryKey !== approvalItem.repositoryKey) throw new WriteDenied("APPROVAL_REVOKED");
     permit.approvalBinding = originalApproval;
-    return { permit, approval: { scope: approvalItem, binding: activeApproval, id: job.approvalId } };
+    return { permit, revision, approval: { scope: approvalItem, binding: activeApproval, id: job.approvalId } };
   }
 
   /** For runner admission and polling. Use guardedDispatch for actual writes. */
@@ -122,18 +140,19 @@ export class RunControl {
   /**
    * Bind an actual write to the final queue/app/approval checks. `begin` must
    * synchronously issue fetch or spawn Git on entry and return its response
-   * promise. Prepare credentials, refs and publication intent before calling.
+   * promise. The preflight runs after live approval; it may commit the dispatch
+   * marker before the final queue, revision, item and job fence.
    */
-  guardedDispatch(input: WriteGuardInput): DispatchWrite {
+  guardedDispatch(input: WriteGuardInput, remotePreflight?: () => Promise<void>): DispatchWrite {
     return async <T>(begin: () => Promise<T>) => {
-      const { response } = await this.authorize(input, begin);
+      const { response } = await this.authorize(input, begin, remotePreflight);
       if (!response) throw new Error("The write was not dispatched.");
       return response;
     };
   }
 
   private async authorize<T>(
-    input: WriteGuardInput, begin?: () => Promise<T>,
+    input: WriteGuardInput, begin?: () => Promise<T>, remotePreflight?: () => Promise<void>,
   ): Promise<{ permit: WritePermit; response?: Promise<T> }> {
     const job = await this.store.getJob(input.jobId);
     this.checkAttempt(job, input);
@@ -141,7 +160,15 @@ export class RunControl {
       throw new WriteDenied("ACTION_NOT_PERMITTED");
     }
     if (input.effect === "reply" && job.noteId === null) throw new WriteDenied("ACTION_NOT_PERMITTED");
-    const original = resolveConfig(await this.config.loadConfig(job.configRevision)).bindings.get(job.bindingId);
+    const revisions = new Map<string, ResolvedConfig>();
+    const load = async (revision: string) => {
+      const cached = revisions.get(revision);
+      if (cached) return cached;
+      const resolved = resolveConfig(await this.config.loadConfig(revision));
+      revisions.set(revision, resolved);
+      return resolved;
+    };
+    const original = (await load(job.configRevision)).bindings.get(job.bindingId);
     if (!original?.enabled) throw new WriteDenied("BINDING_CHANGED");
     const action = original.workflow.action.type;
     if ((job.action === "implement" && action !== "implement") ||
@@ -159,11 +186,20 @@ export class RunControl {
       return { permit, response };
     };
     const initial = await input.transaction(async tx => {
-      const local = await this.checkLocal(tx, input, original, job);
-      if (!local.approval) return { kind: "independent", result: await dispatch(tx, local.permit) } as const;
-      return { kind: "approval", approval: local.approval, observedAt: await beginApprovalObservation(tx) } as const;
+      const local = await this.checkLocal(tx, input, original, job, load);
+      if (!local.approval) {
+        if (remotePreflight) return { kind: "preflight", revision: local.revision } as const;
+        return { kind: "independent", result: await dispatch(tx, local.permit) } as const;
+      }
+      return { kind: "approval", revision: local.revision, approval: local.approval,
+        observedAt: await beginApprovalObservation(tx) } as const;
     });
     if (initial.kind === "independent") return initial.result;
+    if (initial.kind === "preflight") {
+      await remotePreflight?.();
+      return input.transaction(async tx =>
+        dispatch(tx, (await this.checkLocal(tx, input, original, job, load, initial.revision)).permit));
+    }
 
     const source = initial.approval.binding.workItems;
     const ref: WorkItemRef = { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: job.workItemIid };
@@ -176,8 +212,9 @@ export class RunControl {
     } catch {
       throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
     }
+    if (permitted) await remotePreflight?.();
     const checked = await input.transaction(async tx => {
-      const local = await this.checkLocal(tx, input, original, job);
+      const local = await this.checkLocal(tx, input, original, job, load, remotePreflight ? initial.revision : undefined);
       if (permitted) return dispatch(tx, local.permit);
       await applyRevocation(tx, {
         scope: initial.approval.scope, approvalId: initial.approval.id,

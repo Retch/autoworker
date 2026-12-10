@@ -2,6 +2,7 @@ import type { JobResult, PgBoss, QueueOptions } from "pg-boss";
 import { DEFAULT_LIMITS, type PilotLimits } from "../config/schema.js";
 import {
   wrapBossTransaction, type AttemptRef, type InboxDelivery, type RuntimeStore, type RuntimeTransaction,
+  type SettledPublicationHandler,
 } from "../db/store.js";
 
 export const EVENT_QUEUE = "autoworker-events";
@@ -180,7 +181,9 @@ export class RuntimeQueue {
    * Sweep a page of app runs after pg-boss has settled or expired them.
    * Follow nextCursor to exhaustion, then start a fresh sweep on the next tick.
    */
-  async reconcileRuns(store: RuntimeStore, after?: string): Promise<{ repaired: number; nextCursor?: string }> {
+  async reconcileRuns(
+    store: RuntimeStore, after?: string, reconcilePublication?: SettledPublicationHandler,
+  ): Promise<{ repaired: number; nextCursor?: string }> {
     if (!await this.boss.getQueue(RUN_QUEUE)) throw new Error("The run queue is not configured.");
     const ids = await store.listNonterminalRunIds(after);
     let repaired = 0;
@@ -190,7 +193,7 @@ export class RuntimeQueue {
         if (!job) return "missing";
         if (job.state === "completed" || job.state === "cancelled" || job.state === "failed") return job.state;
         return null;
-      });
+      }, reconcilePublication);
       if (changed) repaired++;
     }
     return { repaired, nextCursor: ids.length === 100 ? ids.at(-1) : undefined };
@@ -211,6 +214,8 @@ export class RuntimeQueue {
       return await this.boss.work<RunPayload, void, typeof options>(RUN_QUEUE, options, async ([job]): Promise<JobResult[]> => {
         try {
           if (job.id !== job.data.jobId) throw new Error("The run queue job does not match the runtime job.");
+          const run = await store.getJob(job.id);
+          if (!run || run.terminalAt) return [{ id: job.id, status: "completed" }];
           const lease = await store.withRunLease(job.id, async session => {
             const signal = AbortSignal.any([job.signal, session.signal]);
             let startedToken: string | null = null;
@@ -243,11 +248,14 @@ export class RuntimeQueue {
               return run && !run.terminalAt ? "retry" : undefined;
             });
             if (!claimed || claimed === "retry") return claimed;
-            const ownership: AttemptRef = { jobId: job.id, attemptId: claimed.attemptId, signal, transaction, assertQueueClaim };
+            const ownership: AttemptRef = {
+              jobId: job.id, attemptId: claimed.attemptId, signal, transaction, assertQueueClaim,
+              settlementTransaction: session.transaction,
+            };
             return handle(job.id, {
               queueJobId: job.id, retryCount: job.retryCount, retryLimit: job.retryLimit, signal, ownership,
             });
-          });
+          }, run.repositoryKey);
           if (lease.acquired && lease.value === "terminal_failure") return [{ id: job.id, status: "deadletter" }];
           if (lease.acquired && lease.value !== "retry") return [{ id: job.id, status: "completed" }];
         } catch {

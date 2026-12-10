@@ -1,0 +1,22 @@
+#!/bin/sh
+# Git sends the receive-pack update with the same advertised old object ID.
+# Reject rewinds, deletions and replacements before Git sends any update.
+set -eu
+IFS=' ' read -r local_ref candidate remote_ref advertised || exit 1
+[ "$remote_ref" = "$AUTOWORKER_PUSH_REF" ] || exit 1
+reject_head_change() {
+    umask 077
+    printf '%s\n' remote-head-changed > "$AUTOWORKER_PUSH_REJECTION"
+    exit 1
+}
+if [ -n "$AUTOWORKER_EXPECTED_SHA" ]; then
+    [ "$advertised" = "$AUTOWORKER_EXPECTED_SHA" ] || reject_head_change
+else
+    case "$advertised" in
+        ''|*[!0]*) reject_head_change ;;
+    esac
+fi
+if IFS= read -r extra; then
+    exit 1
+fi
+exit 0

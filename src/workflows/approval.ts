@@ -191,7 +191,7 @@ export async function findApproval(
     WHERE binding_id = $1 AND work_item_source_id = $2 AND work_item_project_key = $3
       AND work_item_iid = $4 AND repository_key = $5 AND revoked_at IS NULL
       AND ($6::uuid IS NULL OR id = $6)
-      AND ($7::timestamptz IS NULL OR grant_occurred_at IS NULL OR grant_occurred_at <= $7)
+      AND ($7::timestamptz IS NULL OR COALESCE(grant_occurred_at, granted_at) <= $7)
   `, [scope.bindingId, scope.workItemSourceId, scope.workItemProjectKey, scope.workItemIid,
     scope.repositoryKey, id ?? null, time]);
   return rows[0]?.id;
