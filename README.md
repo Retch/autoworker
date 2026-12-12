@@ -73,6 +73,8 @@ and recovery. `autoworker --help` lists the commands. All support `--non-interac
 and `--output json`; they never prompt. JSON responses use stable IDs and
 diagnostic codes. Exit statuses are `0` for success, `1` for failure, `2` for
 usage errors, and `3` for an expired `jobs wait` (the job keeps running).
+For details on creating and rotating Podman secrets, see
+[Prepare persistent inputs and credentials](docs/operations/pilot.md#prepare-persistent-inputs-and-credentials).
 
 ## V1 foundation handoff
 
