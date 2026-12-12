@@ -1,0 +1,5 @@
+schemaVersion: 1
+runner:
+  transport: acp-stdio
+  command: npx
+  args: [--yes, "--package=@opencode/cli@2.5.1", "--", opencode, acp]

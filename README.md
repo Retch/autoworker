@@ -14,3 +14,120 @@ flowchart LR
 OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review.
 
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
+
+Autoworker V1 routes authorized GitLab issue and review events to a single
+OpenCode ACP worker. Changes go to a bot branch and draft merge request for
+human review.
+
+## Author configuration
+
+Start with [the GitLab example](examples/config/), the
+[configuration schemas](schemas/v1/), and the
+[Autoworker authoring skill](.agents/skills/autoworker-config/SKILL.md). Put
+`autoworker.yaml` and the example subdirectories at the root of a separate
+configuration repository. Set the project, bot, and authorized actor IDs for
+your pilot. Choose the webhook verification format your GitLab supports and
+a model your operator has provisioned. The example uses the default 30-second
+approval delay and a local required skill. Attach a project-specific check
+as `action.check` (an argv array), or the job records `not_run`.
+
+The dispatcher and worker images use Node.js 26 and install `autoworker`.
+To develop locally with Node.js 26 and Git,
+install dependencies with `npm ci`, then use `npm run build` and
+`npm run --silent autoworker -- <command>`. The authoring commands can run
+without a database or credentials:
+
+```text
+autoworker config validate --config examples/config --output json --non-interactive
+autoworker workflow simulate --config examples/config --binding pilot-implement --event examples/events/gitlab-issue-opened.json --output json
+```
+
+In the config checkout, `config validate` and `workflow simulate` read the
+working tree unless given `--revision <ref>`. `config diff` compares the YAML
+in the working tree with `HEAD`; use `--revision <ref>` for a committed
+candidate and `--base-revision <ref|none>` for a different baseline. Review
+supporting files, including local skill files, in Git as well. In simulation,
+`requestedBinding` identifies the binding used to select the source for the
+sanitized payload. The production router can select a different binding.
+`winner` reports the selected workflow's filters, target, action (including
+any check command), approval delay, and required and optional skills. An
+ignored event has `winner: null` and a reason code. Simulation performs no
+network, live approval, enqueue, or runner operations.
+
+Run `skills lock` in the config checkout to resolve new and changed remote
+skills. `--update` also refreshes unchanged movable references. Review and
+commit `skills.lock.yaml`; neither command activates a revision.
+`workflow export --revision <sha> <workflow-id>` emits a versioned manifest
+containing the workflow, its profile, and selected skill dependencies. Restore
+each `files` entry at its `path` using its `encoding` and Git `mode`. Add
+your own sources and bindings in the destination configuration repository.
+Use dedicated directories for local skills: export rejects directories that
+would include installation bindings, sources, or other configuration.
+Keep credentials out of profiles and skills as well as out of workflow YAML.
+
+## Operate the pilot
+
+Follow the [Podman deployment and GitLab setup guide](docs/operations/pilot.md)
+for startup, secret provisioning, initial `config apply`, runtime diagnostics
+and recovery. `autoworker --help` lists the commands. All support `--non-interactive`
+and `--output json`; they never prompt. JSON responses use stable IDs and
+diagnostic codes. Exit statuses are `0` for success, `1` for failure, `2` for
+usage errors, and `3` for an expired `jobs wait` (the job keeps running).
+
+## V1 foundation handoff
+
+### GitLab PAT trust
+
+The deployment owner must provision a trusted GitLab base URL for each bot PAT
+reference, outside the Git configuration repository. For example, mount this
+JSON map read-only for the worker and make the same policy available to the
+privileged config CLI:
+
+```json
+{
+  "PILOT_GITLAB_BOT_PAT": "https://gitlab.example.com",
+  "INTERNAL_GITLAB_BOT_PAT": "https://git.example.net/gitlab"
+}
+```
+
+The map contains references and exact HTTPS base URLs, including any GitLab
+installation subpath. Keep the PAT values in the worker's secret store. To use
+a different GitLab instance, provision a separate PAT reference and policy
+entry there. Rotate a PAT under its existing reference only for the same
+instance.
+
+- **Config apply:** The CLI loads deployment-controlled trust and checks it
+  on every apply, including first activation. Activation needs the map;
+  only `doctor` needs PAT values for its provider read probes.
+- **Service access:** The dispatcher and worker check trusted origins before
+  looking up or sending a PAT, including for previously accepted revisions.
+  Webhook authentication uses only its webhook secret. The dispatcher
+  event consumer uses a separate read-only GitLab token for approval and
+  comment verification.
+- **GitLab permissions:** Use `api` for a classic PAT. Fine-grained PATs need
+  `User: Read` for `GET /user` so Autoworker can verify the configured bot.
+  Also grant the project-scoped permissions needed by the configured workflow:
+  `Project: Read`, `Work Item: Read` and issue-reply `Create`,
+  `Merge Request: Read` and draft/reply `Create`, and `Code: Download` and
+  `Push` for Git. Read-only diagnostics cannot prove write permissions.
+
+### Run reconciliation
+
+After runtime and pg-boss migrations, start exactly one worker service with
+`worker.register(queue)` and its existing worker-owned persistent volume. The
+runtime database is bound to that volume's identity. Replace the whole worker
+container on restart and remount the same volume; a new empty volume cannot
+recover prepared writes. Use a direct PostgreSQL connection or session-affine
+pooling and leave connections available alongside the run and repository leases.
+
+Schedule `worker.reconcile(queue, cursor)` in the credentialed worker. Follow
+`nextCursor` until absent, even on pages with no repairs, then call
+`worker.cleanupWorktrees()`. The sweep skips live leases and queue claims
+that can still be retried. It checks GitLab for effects left by expired or
+settled jobs without dispatching more writes. The dispatcher can sweep pending
+webhook events independently.
+
+A `needs_attention` job with an unresolved dispatch retains its publication
+record and blocks other runs for the same repository. See
+[worker boundaries](docs/operations/worker-boundaries.md) for what to inspect
+before resolving one.

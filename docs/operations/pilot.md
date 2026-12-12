@@ -1,0 +1,339 @@
+# Run the Autoworker V1 GitLab pilot
+
+Use a dedicated GitLab project with sanitized issues, a protected default
+branch, and known CI. Give the worker bot Developer access only to the project
+or projects listed in the configuration. Permit the `autoworker/*` branches
+needed for the pilot; protect other branch patterns and require human review
+to merge. Configure an explicit target repository and a check command that
+can run with the worker image's tooling, if the pilot requires a check.
+
+## Host and namespace requirements
+
+Use a dedicated, unprivileged Linux account with rootless Podman and
+`podman-compose` 1.5.0 or newer. For Quadlet, use cgroup v2 and a Podman
+version whose user generator supports `Notify=healthy`, `SeccompProfile` and
+`UserNS=keep-id`.
+Use an OCI runtime and a host security policy that permit nested PID
+namespaces. See [worker boundaries](worker-boundaries.md) for how the
+supervisor uses them.
+
+Before provisioning, inspect the host as the service account:
+
+```bash
+uname -r
+podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}'
+getsubids "$(id -un)"
+getsubids -g "$(id -un)"
+podman unshare cat /proc/self/uid_map /proc/self/gid_map
+sysctl user.max_user_namespaces user.max_pid_namespaces
+```
+
+Use Linux 5.3 or later and subordinate UID and GID allocations large enough
+to map container IDs 999 (PostgreSQL) and 12001 (ACP); a normal 65,536-ID
+allocation suffices. Where applicable, check distribution policy for
+unprivileged user namespaces and host LSM restrictions. Start Podman without
+`sudo`. Both deployments map the service account to container UID/GID 0 with
+`keep-id:uid=0,gid=0`. Only the worker gets the capabilities needed to create
+the contained PID namespace, drop privileges, and manage its checkouts. It
+has a private PID namespace and a read-only image root. Do not mount an engine
+socket or switch to rootful, privileged, or unconfined operation if the host
+rejects the namespace.
+
+Produce the worker-only seccomp profile from the vendor's default-deny
+Podman profile. The usual Fedora path is `/usr/share/containers/seccomp.json`;
+use the matching vendor file on other distributions. This keeps the vendor
+baseline, removes allow rules enabled by `CAP_SYS_ADMIN` and unused mount
+and namespace-management calls, and admits exactly
+`unshare(CLONE_NEWPID)` and `pidfd_open(..., 0)` for the supervisor. Refresh it
+when the vendor policy changes. If a host LSM still denies the isolated
+launch, use a supported host or have the administrator review the specific
+denial for this service.
+
+## Prepare persistent inputs and credentials
+
+Run these commands from this application's checkout, as the deployment
+account. Keep application source, deployment secrets, and the configuration
+checkout separate.
+
+```bash
+state="$HOME/.local/share/autoworker"
+umask 077
+mkdir -p "$state"/{trust,skill-store,secrets/{dispatcher-gitlab,worker-gitlab,webhooks,models}}
+git init --bare "$state/config.git"
+python3 deploy/worker-seccomp.py /usr/share/containers/seccomp.json > "$state/worker-seccomp.json"
+```
+
+Use `git init --bare` only for first setup. The bare repository is mounted
+read-only into both services. The activation operator uses that **same**
+repository read-write so `refs/autoworker/revisions/<sha>` pins and the Git
+objects behind them are immediately visible to both services. Do not replace
+the mounted directory, use independent clones, prune these refs, or remove
+staged skill bundles while the runtime database can refer to them. Keep the
+skill store private (`0700`), owned by the deployment account. Activation
+stages there; the trusted worker mounts it at the same container path.
+
+Create these three external Podman secrets with distinct single-line
+passwords from the deployment secret manager. The `.initial-*` paths below
+denote private input files provisioned by that manager. Neither the files nor
+secret values go into Git or command arguments:
+
+```bash
+podman secret create autoworker-postgres-db "$state/.initial-postgres-password"
+podman secret create autoworker-dispatcher-db "$state/.initial-dispatcher-password"
+podman secret create autoworker-worker-db "$state/.initial-worker-password"
+```
+
+Both launchers and the operator commands mount these secrets under their
+original names in `/run/secrets/`. PostgreSQL initializes two non-superuser
+logins from those secrets on its first start. Dispatcher owns schema setup and maintenance; worker has
+separate queue and runtime grants and cannot change the active revision.
+Replacing secret files alone does not rotate passwords stored by PostgreSQL.
+Coordinate role password rotation in PostgreSQL with replacing the relevant
+Podman secret and recreating containers. On an existing cluster, provision
+these roles and ensure the dispatcher role owns both app schemas before
+starting the stack; the PostgreSQL init hook does not rerun on an existing
+volume.
+
+Install the files below with mode `0600` in the private directories above.
+One file holds one secret value; use the precise reference as its basename:
+
+- `trust/gitlab.json`: Deployment-controlled JSON such as
+  `{"PILOT_GITLAB_BOT_PAT":"https://gitlab.example.com"}`. Use the actual
+  HTTPS base including any GitLab installation subpath. The dispatcher,
+  worker and privileged activation command use this same map.
+- `secrets/dispatcher-gitlab/PILOT_GITLAB_BOT_PAT`: Read-only GitLab API PAT
+  for approval and comment verification; use a reader identity with project
+  access and scope such as `read_api`. The filename matches the reference in
+  YAML, while the value is distinct from the worker PAT. Dispatcher also
+  enforces API reads in its GitLab client and receives no model or worker DB
+  credentials.
+- `secrets/worker-gitlab/PILOT_GITLAB_BOT_PAT`: PAT of the configured GitLab
+  bot, kept out of the ACP subprocess. Classic PATs use `api`. For fine-grained
+  PATs, provision `User: Read`, project read, work item and merge request read
+  and required create permissions, plus `Code: Download` and `Push` as
+  described in the [README](../../README.md#gitlab-pat-trust).
+- `secrets/webhooks/PILOT_GITLAB_WEBHOOK`: GitLab project webhook secret.
+  Dispatcher verifies it before recording a delivery. Worker does not mount it.
+- `secrets/models/openai`: The key for the `openai` model provider in the
+  example. Use the provider ID before the slash in `profile.model`; supported
+  keys are `anthropic`, `google`, `openai`, `opencode`, and `openrouter`.
+  The worker passes only that selected model key to ACP.
+
+Keep PostgreSQL and GitLab clocks synchronized. Rotate credentials in their
+private stores. For file-backed PATs and webhook/model secrets, atomic file
+replacement inside the mounted directories is visible without changing YAML.
+Restart the dispatcher and replace the worker when the trusted-origin map
+changes; services load that policy at process startup. A new GitLab instance
+requires a new reference and a new trust map entry.
+
+## Start one stack
+
+Compose and Quadlet are alternative launchers for exactly `postgres`,
+`dispatcher`, and `worker`. Compose disables the shared pod so each container
+uses the same explicit UID/GID mapping as its Quadlet counterpart. Both
+launchers use the same local resource names and state paths. Never start
+both stacks against those resources.
+PostgreSQL is on the internal `autoworker-private` network with no published
+port. Dispatcher and worker also have an egress bridge for GitLab and model
+API access. Only the dispatcher publishes a port, on host loopback.
+
+### Compose
+
+From the application's checkout:
+
+```bash
+podman-compose up -d
+podman-compose ps
+podman-compose logs dispatcher worker
+```
+
+The command builds the application images when needed. Use
+`podman-compose up -d --build` when changing the application images.
+
+### Quadlet
+
+Install the same app images and the user units, then start the worker unit
+which pulls in dispatcher and PostgreSQL:
+
+```bash
+podman build -t localhost/autoworker-dispatcher:v1 -f containers/dispatcher.Containerfile .
+podman build -t localhost/autoworker-worker:v1 -f containers/worker.Containerfile .
+install -m 0644 deploy/postgres-init.sh "$state/postgres-init.sh"
+quadlets="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
+install -d "$quadlets"
+install -m 0644 deploy/quadlet/* "$quadlets/"
+systemctl --user daemon-reload
+systemctl --user start autoworker-worker.service
+journalctl --user -u autoworker-dispatcher.service -u autoworker-worker.service
+```
+
+For boot startup, set `[Install] WantedBy=default.target` in a drop-in for
+`autoworker-worker.container`, reload the user generator, and enable user
+lingering if your host policy permits it. The shipped units start on demand.
+
+### Readiness and startup ownership
+
+Dispatcher retries the database connection, applies runtime migrations
+001–004 and pg-boss migrations, configures the event/dead-letter/run queues and
+grants worker access. It reconciles pending inbox deliveries and registers
+both event consumers before binding HTTP. `GET /readyz` on `127.0.0.1:8080`
+probes the runtime migrations and queue configuration. Readiness can be
+healthy before first config activation; webhook POSTs then return
+`NO_ACTIVE_REVISION`. The worker waits for the runtime schema, queue policies,
+and grants; it starts pg-boss with migrations and supervision disabled.
+
+The worker locks and binds its runtime volume, sweeps abandoned runs, cleans
+settled worktrees, and only then registers the run consumer. Worker health
+requires a registered worker and readable runtime queues. ACP launch and model
+use are separate from routine health; use `doctor` for a launch diagnosis.
+
+## Activate a reviewed config revision
+
+In the separate authoring checkout, start with [the example](../../examples/config/)
+and [authoring skill](../../.agents/skills/autoworker-config/SKILL.md).
+Review the diff, skill lock, target project and actor IDs before committing.
+Import the reviewed branch from a local trusted checkout or fetch it into the
+service's bare Git repository. The example below imports a local `main`;
+set `config_checkout` to that checkout's absolute path:
+
+```bash
+git --git-dir="$state/config.git" fetch "$config_checkout" refs/heads/main:refs/heads/main
+revision=$(git --git-dir="$state/config.git" rev-parse refs/heads/main)
+```
+
+Use this operator command wrapper from the rootless deployment account. It is
+an on-demand CLI invocation; it mounts no worker runtime or provider tokens.
+Keep the deployment account and this DB-owner invocation privileged.
+
+```bash
+aw_admin() {
+  podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 \
+    --cap-drop=ALL --security-opt no-new-privileges --read-only \
+    --network autoworker-egress --network autoworker-private --entrypoint /usr/local/bin/autoworker \
+    --secret autoworker-dispatcher-db,mode=0400 \
+    -e PGHOST=postgres -e PGDATABASE=autoworker -e PGUSER=autoworker_dispatcher \
+    -e AUTOWORKER_PG_PASSWORD_FILE=/run/secrets/autoworker-dispatcher-db \
+    -e AUTOWORKER_CONFIG_DIR=/config -e AUTOWORKER_SKILL_STORE=/skill-store \
+    -e AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json \
+    -v "$state/config.git:/config:rw,z" -v "$state/skill-store:/skill-store:rw,z" \
+    -v "$state/trust:/run/autoworker-trust:ro,z" \
+    localhost/autoworker-dispatcher:v1 "$@"
+}
+aw_admin config apply --revision "$revision" --expect-revision none --output json
+```
+
+Use the previous active SHA instead of `none` on subsequent applies. Use the
+same expected-revision check for a rollback. A conflicting activation reports
+`ACTIVE_REVISION_CONFLICT`. Activation validates PAT origin trust, stages locked
+skills, pins the commit, and atomically changes the pointer and revokes
+incompatible bindings. Already accepted jobs continue to reference their
+original committed revisions, subject to the live binding/approval fences.
+
+## Connect GitLab
+
+On the host's HTTPS reverse proxy, forward only the intended
+`POST /webhooks/<source-id>` routes to `http://127.0.0.1:8080`. Preserve the
+exact request body and authentication/ID headers. Restrict ingress to GitLab
+where possible and avoid logging webhook credentials or request bodies.
+Configure a project webhook such as `https://autoworker.example.net/webhooks/pilot`
+with Issue and Comment (Note) events enabled. Match `webhookVerification`:
+
+- `signing-token`: configure a supported signing token (`whsec_…`) and pass
+  `webhook-id`, `webhook-timestamp`, and `webhook-signature`.
+- `legacy-secret`: configure the webhook secret token and pass
+  `X-Gitlab-Token` plus GitLab's delivery ID headers. The example uses this mode.
+
+Keep TLS verification enabled. Set up `agent:ready` as the pilot approval
+label or label-backed board column. Only explicitly authorized GitLab user IDs
+can authorize jobs. Authenticated withdrawals or closures revoke immediately
+in the ingress transaction, even if a run is busy. The worker also rechecks
+live approval before starting and before every write.
+
+## Diagnose jobs and recover
+
+Use `aw_admin jobs list --output json` and `jobs get <id>` through the same
+wrapper. List returns up to 50 jobs; pass the returned `nextCursor` as
+`--before`. `jobs wait <id> --timeout <seconds>` returns status 3 if unfinished
+at the deadline and does not request cancellation. `jobs cancel <id>` records
+a cancellation request. Compare `cancelRequestedAt`, `runnerStartedAt` and
+`runnerStoppedAt` with `completedSteps`, `checkResult` and the separate
+publication object. Inspect the pushed and observed SHAs, MR URL/IID, reply
+note ID, and any `dispatching` value before drawing conclusions about writes.
+
+Run `doctor` as an explicit operator diagnostic in a fresh worker-image
+container on the same networks. Give it only scratch runtime storage and the
+secrets necessary for its probes:
+
+```bash
+podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 --pid=private \
+  --read-only --tmpfs /var/lib/autoworker:rw,exec,nosuid,nodev,mode=0755 \
+  --cap-drop=ALL --cap-add=SYS_ADMIN,SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER \
+  --security-opt no-new-privileges --security-opt "seccomp=$state/worker-seccomp.json" \
+  --network autoworker-egress --network autoworker-private \
+  --entrypoint /usr/local/bin/autoworker --secret autoworker-worker-db,mode=0400 \
+  -e PGHOST=postgres -e PGDATABASE=autoworker -e PGUSER=autoworker_worker \
+  -e AUTOWORKER_PG_PASSWORD_FILE=/run/secrets/autoworker-worker-db -e AUTOWORKER_CONFIG_DIR=/config \
+  -e AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json \
+  -e AUTOWORKER_GITLAB_SECRETS=/run/autoworker-gitlab \
+  -e AUTOWORKER_WEBHOOK_SECRETS=/run/autoworker-webhooks \
+  -e AUTOWORKER_MODEL_SECRETS=/run/autoworker-models \
+  -v "$state/config.git:/config:ro,z" -v "$state/trust:/run/autoworker-trust:ro,z" \
+  -v "$state/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z" \
+  -v "$state/secrets/webhooks:/run/autoworker-webhooks:ro,z" \
+  -v "$state/secrets/models:/run/autoworker-models:ro,z" \
+  localhost/autoworker-worker:v1 doctor --non-interactive --output json
+```
+
+`doctor` uses the active configuration unless given `--revision`. It checks
+configuration, DB connection, the required secret references, trusted GitLab
+read access using the worker PAT, and the isolated ACP handshake and model
+selection. It sends no prompt, so it cannot establish that the model service
+accepts generation requests. It does not check the dispatcher PAT, actual
+webhook delivery, or the GitLab permissions that require writes; inspect
+`not_verified` diagnostics. It logs no secret values.
+
+Keep the same rootless account and `autoworker-runtime` volume when replacing
+the whole worker container. Do not copy its identity file to another volume.
+The database compares the volume identity at startup; a process-lifetime
+`flock` prevents workers from using the same volume concurrently. Use direct
+PostgreSQL or a session-affine pool and reserve connections for the job and
+repository leases, independent polling, and both pg-boss instances.
+
+The worker calls `reconcile(queue, cursor)` on startup and each sweep, through
+the final cursor even when a page repairs nothing, then cleans worktrees.
+Reconciliation can observe and record a remote effect; it never replays an
+ambiguous write. The dispatcher periodically reconciles pending events and
+removes expired history. Defaults are 60 seconds between sweeps, seven days
+for pending and terminal pg-boss data, seven days for terminal-delivery
+deduplication and 30 days for resolved job history. To override them, add
+positive integer seconds to the service's environment:
+`AUTOWORKER_SWEEP_SECONDS` (both, maximum 86400), and
+`AUTOWORKER_QUEUE_PENDING_SECONDS`, `AUTOWORKER_QUEUE_TERMINAL_SECONDS`,
+`AUTOWORKER_DELIVERY_DEDUP_SECONDS`, `AUTOWORKER_JOB_HISTORY_SECONDS`
+(dispatcher). Pending raw payloads are scrubbed at terminal processing.
+`needs_attention` and work links survive routine history cleanup.
+
+An unconfirmed runner stop forces the whole worker container to exit within
+35 seconds, even if its queue and database have already closed. The deadline
+also covers teardown failures during a signal-driven shutdown. The service
+restarts the worker with a fresh PID namespace. If the failure persists,
+pause intake, inspect the rootless host and volume, and replace the container
+using the same mounts. In Compose use
+`podman-compose up -d --no-deps --force-recreate worker`; in Quadlet use
+`systemctl --user restart autoworker-worker.service`. An unresolved publication
+fences the repository. Inspect its durable record and the authoritative
+GitLab branch, MR or reply before any authorized administrative repair.
+Do not delete the intent or force-restore its pg-boss job. See
+[worker boundaries](worker-boundaries.md) for the failure cases.
+
+## Stop and retain state
+
+Disable the GitLab webhook or pause the proxy route before a planned shutdown.
+`podman-compose down` stops and removes the services; do not pass `-v`.
+For Quadlet, stop `autoworker-worker.service`,
+`autoworker-dispatcher.service`, and `autoworker-postgres.service` with
+`systemctl --user stop`. Back up PostgreSQL, the runtime volume, the config
+Git repository with its pins, and the skill store together. Treat the runtime
+volume as sensitive: it contains repository data and pending artifacts. Delete
+these only when intentionally retiring the pilot and after resolving pending
+publication records.

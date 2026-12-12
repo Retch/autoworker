@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "provider", "baseUrl", "projectId", "webhookSecretRef", "webhookVerification", "botTokenRef", "policy"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
+    "provider": { "const": "gitlab" },
+    "baseUrl": { "type": "string", "pattern": "^https://" },
+    "projectId": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "webhookSecretRef": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+    "webhookVerification": { "enum": ["signing-token", "legacy-secret"] },
+    "botTokenRef": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["botUserId", "authorizedActorIds"],
+      "properties": {
+        "botUserId": { "$ref": "#/definitions/userId" },
+        "authorizedActorIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/userId" } }
+      }
+    }
+  },
+  "definitions": {
+    "userId": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+  }
+}

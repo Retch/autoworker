@@ -1,0 +1,247 @@
+import type { FileHandle } from "node:fs/promises";
+import { resolveConfig } from "../config/resolve.js";
+import type { ConfigRepository } from "../config/revisions.js";
+import {
+  botBranch, findWorkLink, finishJob, inAttempt, insertPublication, readPublication, recordStep,
+  type PublicationIntent, type TerminalState,
+} from "../db/publication.js";
+import type { AttemptRef, JobRecord, RuntimeStore } from "../db/store.js";
+import type { ProviderRegistry } from "../providers/registry.js";
+import type { RunHandler, RuntimeQueue } from "../queue/pg-boss.js";
+import { runAgent } from "../runner/acp-stdio.js";
+import { assertRunnerAvailable, RunnerError } from "../runner/process.js";
+import { ReviewHeadChanged, Worktrees } from "../runner/worktree.js";
+import { prepareProfileSkills } from "../skills/lock.js";
+import { runCheck } from "./check.js";
+import { commentTarget, JobBlocked, loadTaskContext, replyMarker, taskPrompt } from "./context.js";
+import { RunControl, WriteDenied } from "./control.js";
+import { commitChanges } from "./git.js";
+import { Publisher, type PublicationResult } from "./publish.js";
+import { claimWorkerVolume } from "./volume.js";
+
+export type JobOutcome = PublicationResult;
+
+export interface WorkerDependencies {
+  store: RuntimeStore;
+  config: ConfigRepository;
+  providers: ProviderRegistry;
+  /** Private, persistent volume shared by successive instances of the single worker service. */
+  runtimeDirectory: string;
+  readModelKey(providerId: string): string | undefined | Promise<string | undefined>;
+  onRunnerCleanupUnconfirmed?: () => void;
+}
+
+export class RunWorker {
+  readonly control: RunControl;
+  private readonly publisher: Publisher;
+  private readonly worktrees: Worktrees;
+  private volumeLock?: FileHandle;
+
+  constructor(private readonly deps: WorkerDependencies) {
+    const { store, config, providers, runtimeDirectory } = deps;
+    this.control = new RunControl(store, config, providers);
+    this.worktrees = new Worktrees(runtimeDirectory, providers);
+    this.publisher = new Publisher({ store, config, providers, control: this.control, worktrees: this.worktrees });
+  }
+
+  async register(queue: RuntimeQueue, recover?: () => Promise<void>): Promise<string> {
+    if (this.volumeLock) throw new Error("The runtime worker is already registered.");
+    const volume = await claimWorkerVolume(this.deps.runtimeDirectory);
+    try {
+      await this.deps.store.bindWorkerVolume(volume.id);
+      this.volumeLock = volume.lock;
+      await this.cleanupWorktrees();
+      await recover?.();
+      return await queue.registerRunConsumer(this.deps.store, this.handle);
+    } catch (error) {
+      this.volumeLock = undefined;
+      await volume.lock.close();
+      throw error;
+    }
+  }
+
+  private assertVolumeOwned(): void {
+    if (!this.volumeLock) throw new Error("Register the worker with its persistent volume first.");
+  }
+
+  reconcile(queue: RuntimeQueue, after?: string) {
+    this.assertVolumeOwned();
+    return queue.reconcileRuns(this.deps.store, after, (tx, job) => this.publisher.reconcileSettled(tx, job));
+  }
+
+  async cleanupWorktrees(): Promise<void> {
+    this.assertVolumeOwned();
+    assertRunnerAvailable();
+    const { store } = this.deps;
+    await this.worktrees.reconcile(async (id, remove) => {
+      const repositoryKey = (await store.getJob(id))?.repositoryKey;
+      await store.withRunLease(id, async lease => {
+        const job = await lease.transaction(tx => store.getJob(id, tx));
+        if (!job || job.terminalAt) await remove();
+      }, repositoryKey);
+    });
+  }
+
+  private readonly handle: RunHandler = async (id, attempt) => {
+    try {
+      const outcome = await this.runJob(id, attempt.ownership, attempt.retryCount < attempt.retryLimit);
+      if (outcome === "retry") return "retry";
+      if (outcome === "failed" || outcome === "needs_attention") return "terminal_failure";
+    } finally {
+      try {
+        assertRunnerAvailable();
+      } catch {
+        this.deps.onRunnerCleanupUnconfirmed?.();
+      }
+    }
+  };
+
+  private finish(attempt: AttemptRef, state: TerminalState, reason: string): Promise<TerminalState> {
+    return inAttempt(this.deps.store, attempt, (tx, job) => finishJob(tx, job, state, reason), "settlement");
+  }
+
+  async runJob(jobId: string, attempt: AttemptRef, allowRetry = true): Promise<JobOutcome> {
+    this.assertVolumeOwned();
+    if (jobId !== attempt.jobId) throw new Error("Mismatched run attempt.");
+    const { store, config, providers } = this.deps;
+    const initial = await inAttempt(store, attempt, async (tx, job) => ({
+      job, publication: await readPublication(tx, job.id),
+    }));
+    const { job } = initial;
+    if (job.terminalAt) return job.state as TerminalState;
+    if (job.state === "cancel_requested" && !initial.publication) {
+      return this.finish(attempt, "cancelled", "RUN_CANCELLED");
+    }
+    const snapshot = await config.loadConfig(job.configRevision);
+    const resolved = resolveConfig(snapshot);
+    const binding = resolved.bindings.get(job.bindingId);
+    if (!binding) return this.finish(attempt, "needs_attention", "BINDING_CHANGED");
+    const repository = { source: binding.repository };
+    let outcome: JobOutcome | undefined;
+    let preserveWorktree = false;
+    try {
+      if (initial.publication) {
+        return outcome = await this.publisher.resumePublication(job.id, attempt, allowRetry);
+      }
+      if (job.state === "publishing") return outcome = await this.finish(attempt, "needs_attention", "PUBLICATION_INTENT_MISSING");
+      const coding = job.action === "implement" || job.action === "follow_up";
+      const effect = coding ? "repository" : "reply";
+      await this.control.assertWriteAllowed({ ...attempt, effect });
+      assertRunnerAvailable();
+      await this.worktrees.removeJob(repository, job.id);
+      const monitor = this.control.monitor(attempt, effect, resolved.limits);
+      let intent: PublicationIntent;
+      let checkResult: JobRecord["checkResult"] = "not_run";
+      try {
+        const branch = botBranch(job);
+        const link = await inAttempt(store, attempt, tx => findWorkLink(tx, job.repositoryKey, { branch }));
+        const context = await loadTaskContext(job, binding, providers, link);
+        const { review } = context;
+        const marker = context.comment ? replyMarker(binding, job) : null;
+        if (marker) {
+          const { source, ref } = commentTarget(binding, job);
+          const existing = await providers.get(source.provider).findOrReplyToThread(source, ref, { kind: "find_reply", marker });
+          if (existing.kind === "reply") return outcome = await this.finish(attempt, "succeeded", "COMMENT_ALREADY_ANSWERED");
+        }
+        let target = review?.targetBranch ?? null;
+        let candidateSha: string | null = null;
+        let replyBody: string | null = null;
+        if (job.action === "clarify") {
+          replyBody = "Could you clarify what you need? Use `@autoworker explain …` for an answer or `@autoworker fix …` to request a change.";
+        } else if (job.replyTemplate === "approval_required") {
+          replyBody = "I did not make changes. A fix needs a live implementation approval on the linked work item and an enabled feedback workflow.";
+        } else {
+          const base = await this.worktrees.fetchBase(repository,
+            review ? { reviewIid: review.ref.iid, expectedSha: review.headSha } : undefined);
+          target ??= base.defaultBranch;
+          const skills = await prepareProfileSkills(snapshot, binding.profile.id);
+          const modelApiKey = await this.deps.readModelKey(binding.profile.model.split("/")[0]);
+          const worktree = await this.worktrees.prepareWorktree(repository, base.sha, job.id);
+          await this.control.recordRunnerStarting(attempt);
+          monitor.signal.throwIfAborted();
+          const deadlineAt = performance.now() + resolved.limits.codingDeadlineSeconds * 1000;
+          const result = await runAgent({
+            worktree, runner: resolved.main.runner, model: binding.profile.model, modelApiKey,
+            mode: coding ? "code" : "answer", instructions: binding.profile.instructions,
+            task: taskPrompt(job, context), skills, deadlineSeconds: resolved.limits.codingDeadlineSeconds,
+          }, monitor.signal);
+          monitor.signal.throwIfAborted();
+          if (result.stopReason !== "end_turn") throw new RunnerError(`ACP_${result.stopReason.toUpperCase()}`);
+          await inAttempt(store, attempt, (tx, current) => recordStep(tx, current, "agent_completed"));
+          if (coding) {
+            await this.worktrees.finishEditing(worktree);
+            candidateSha = await commitChanges(worktree);
+            const check = binding.workflow.action.check;
+            if (candidateSha && check) {
+              const checkWorktree = await this.worktrees.prepareCheckCheckout(repository, worktree, candidateSha);
+              const timeout = AbortSignal.timeout(Math.max(1, Math.floor(deadlineAt - performance.now())));
+              try {
+                checkResult = await runCheck(checkWorktree, check, AbortSignal.any([monitor.signal, timeout])) ? "passed" : "failed";
+              } catch (error) {
+                if (!timeout.aborted || monitor.signal.aborted || error instanceof RunnerError) throw error;
+                checkResult = "failed";
+              }
+            }
+            await inAttempt(store, attempt, (tx, current) => recordStep(tx, current,
+              checkResult === "not_run" ? "changes_inspected" : "check_completed", checkResult));
+            if (job.action === "follow_up") {
+              replyBody = candidateSha ? "I pushed the requested update to this merge request."
+                : "I inspected the current merge request and found no changes to publish.";
+            }
+          } else {
+            // Quote model output so it cannot issue GitLab quick actions; suppress model-generated mentions.
+            const answer = result.output.trim().slice(0, 12000).replaceAll("@", "@\u200B");
+            replyBody = answer ? answer.split(/\r\n?|\n/u).map(line => `> ${line}`).join("\n")
+              : "I could not produce an answer from the available context.";
+          }
+        }
+        monitor.signal.throwIfAborted();
+        if (candidateSha && checkResult !== "failed") await this.worktrees.pinCandidate(repository, job.id, candidateSha);
+        if (replyBody && checkResult !== "failed") await this.worktrees.stageReply(repository, job.id, replyBody);
+        intent = {
+          branch, target, expectedSha: review?.headSha ?? null, candidateSha,
+          reviewIid: review?.ref.iid ?? null, reviewUrl: review?.url ?? null, replyMarker: replyBody ? marker : null,
+        };
+      } catch (error) {
+        preserveWorktree = error instanceof RunnerError && error.code === "ACP_CLEANUP_UNCONFIRMED";
+        if (preserveWorktree) this.deps.onRunnerCleanupUnconfirmed?.();
+        throw error;
+      } finally {
+        await monitor.stop();
+        if (!preserveWorktree) await this.control.recordRunnerStopped(attempt);
+      }
+      if (checkResult === "failed") return outcome = await this.finish(attempt, "failed", "CHECK_FAILED");
+      if (!intent.candidateSha && !intent.replyMarker) return outcome = await this.finish(attempt, "succeeded", "NO_CHANGES");
+      const disposition = await inAttempt(store, attempt, async (tx, current) => {
+        if (current.state === "cancel_requested") return finishJob(tx, current, "cancelled", "RUN_CANCELLED");
+        if (await insertPublication(tx, current, intent)) return "prepared";
+        return finishJob(tx, current, "needs_attention", "PRIOR_PUBLICATION_UNRESOLVED");
+      });
+      if (disposition !== "prepared") return outcome = disposition;
+      return outcome = await this.publisher.resumePublication(job.id, attempt, allowRetry);
+    } catch (error) {
+      attempt.signal.throwIfAborted();
+      // Publication owns effect reconciliation; a DB or lease error must leave its intent intact.
+      if (await inAttempt(store, attempt, tx => readPublication(tx, job.id))) throw error;
+      if (error instanceof RunnerError && error.code === "ACP_CLEANUP_UNCONFIRMED") {
+        preserveWorktree = true;
+        return outcome = await this.finish(attempt, "needs_attention", "RUNNER_STOP_UNCONFIRMED");
+      }
+      if (error instanceof JobBlocked) return outcome = await this.finish(attempt, "needs_attention", error.code);
+      if (error instanceof ReviewHeadChanged) return outcome = await this.finish(attempt, "needs_attention", "REMOTE_BRANCH_CHANGED");
+      if (error instanceof RunnerError) return outcome = await this.finish(attempt, "failed", error.code);
+      if (error instanceof WriteDenied && !["APPROVAL_CHECK_UNAVAILABLE", "ACTIVE_REVISION_MOVED"].includes(error.code)) {
+        return outcome = await this.finish(attempt, "cancelled", error.code);
+      }
+      const current = await inAttempt(store, attempt, async (_tx, owned) => owned);
+      if (current.state === "cancel_requested") return outcome = await this.finish(attempt, "cancelled", "RUN_CANCELLED");
+      const reason = error instanceof WriteDenied ? error.code : "RUN_PREPARATION_FAILED";
+      return outcome = allowRetry ? "retry" : await this.finish(attempt, "failed", reason);
+    } finally {
+      if (outcome && outcome !== "retry" && !preserveWorktree && !attempt.signal.aborted) {
+        // The outcome is durable; failed local maintenance can be retried by the next sweep.
+        await this.worktrees.removeJob(repository, job.id).catch(() => {});
+      }
+    }
+  }
+}

@@ -1,0 +1,5 @@
+id: pilot-implement
+workflow: implement
+slots:
+  issues: pilot
+  target: pilot

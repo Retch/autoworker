@@ -1,0 +1,147 @@
+x-podman:
+  in_pod: false
+
+services:
+  postgres:
+    image: docker.io/library/postgres:17-bookworm
+    userns_mode: "keep-id:uid=0,gid=0"
+    user: "0:0"
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: autoworker
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/autoworker-postgres-db
+    secrets:
+      - source: autoworker-postgres-db
+        mode: "0400"
+      - source: autoworker-dispatcher-db
+        uid: "999"
+        gid: "999"
+        mode: "0400"
+      - source: autoworker-worker-db
+        uid: "999"
+        gid: "999"
+        mode: "0400"
+    volumes:
+      - autoworker-postgres:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sh:/docker-entrypoint-initdb.d/00-autoworker.sh:ro,z
+    networks:
+      - private
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "autoworker"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  dispatcher:
+    image: localhost/autoworker-dispatcher:v1
+    build:
+      context: .
+      dockerfile: containers/dispatcher.Containerfile
+    depends_on:
+      - postgres
+    userns_mode: "keep-id:uid=0,gid=0"
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges"]
+    restart: unless-stopped
+    stop_grace_period: 45s
+    environment:
+      PGHOST: postgres
+      PGDATABASE: autoworker
+      PGUSER: autoworker_dispatcher
+      AUTOWORKER_PG_PASSWORD_FILE: /run/secrets/autoworker-dispatcher-db
+      AUTOWORKER_CONFIG_DIR: /config
+      AUTOWORKER_GITLAB_TRUST_FILE: /run/autoworker-trust/gitlab.json
+      AUTOWORKER_GITLAB_SECRETS: /run/autoworker-gitlab
+      AUTOWORKER_WEBHOOK_SECRETS: /run/autoworker-webhooks
+    secrets:
+      - source: autoworker-dispatcher-db
+        mode: "0400"
+    volumes:
+      - ${HOME}/.local/share/autoworker/config.git:/config:ro,z
+      - ${HOME}/.local/share/autoworker/trust:/run/autoworker-trust:ro,z
+      - ${HOME}/.local/share/autoworker/secrets/dispatcher-gitlab:/run/autoworker-gitlab:ro,Z
+      - ${HOME}/.local/share/autoworker/secrets/webhooks:/run/autoworker-webhooks:ro,z
+    networks:
+      - egress
+      - private
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/readyz',{signal:AbortSignal.timeout(3000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 120s
+
+  worker:
+    image: localhost/autoworker-worker:v1
+    build:
+      context: .
+      dockerfile: containers/worker.Containerfile
+    depends_on:
+      - dispatcher
+    userns_mode: "keep-id:uid=0,gid=0"
+    user: "0:0"
+    pid: private
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SYS_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt:
+      - no-new-privileges
+      - seccomp=${HOME}/.local/share/autoworker/worker-seccomp.json
+    restart: unless-stopped
+    stop_grace_period: 45s
+    environment:
+      PGHOST: postgres
+      PGDATABASE: autoworker
+      PGUSER: autoworker_worker
+      AUTOWORKER_PG_PASSWORD_FILE: /run/secrets/autoworker-worker-db
+      AUTOWORKER_CONFIG_DIR: /config
+      AUTOWORKER_SKILL_STORE: /skill-store
+      AUTOWORKER_GITLAB_TRUST_FILE: /run/autoworker-trust/gitlab.json
+      AUTOWORKER_GITLAB_SECRETS: /run/autoworker-gitlab
+      AUTOWORKER_MODEL_SECRETS: /run/autoworker-models
+      AUTOWORKER_RUNTIME_DIR: /var/lib/autoworker
+    secrets:
+      - source: autoworker-worker-db
+        mode: "0400"
+    volumes:
+      - autoworker-runtime:/var/lib/autoworker
+      - ${HOME}/.local/share/autoworker/config.git:/config:ro,z
+      - ${HOME}/.local/share/autoworker/skill-store:/skill-store:rw,z
+      - ${HOME}/.local/share/autoworker/trust:/run/autoworker-trust:ro,z
+      - ${HOME}/.local/share/autoworker/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z
+      - ${HOME}/.local/share/autoworker/secrets/models:/run/autoworker-models:ro,z
+    networks:
+      - egress
+      - private
+    healthcheck:
+      test: ["CMD", "node", "/opt/autoworker/app/src/runtime/services.js", "worker-health"]
+      interval: 10s
+      timeout: 8s
+      retries: 6
+      start_period: 120s
+
+networks:
+  private:
+    name: autoworker-private
+    internal: true
+  egress:
+    name: autoworker-egress
+
+volumes:
+  autoworker-postgres:
+    name: autoworker-postgres
+  autoworker-runtime:
+    name: autoworker-runtime
+
+secrets:
+  autoworker-postgres-db:
+    external: true
+  autoworker-dispatcher-db:
+    external: true
+  autoworker-worker-db:
+    external: true

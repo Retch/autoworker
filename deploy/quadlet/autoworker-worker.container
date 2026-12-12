@@ -1,0 +1,42 @@
+[Unit]
+Description=Autoworker ACP runner and recovery worker
+Requires=autoworker-dispatcher.service
+After=autoworker-dispatcher.service
+
+[Container]
+Image=localhost/autoworker-worker:v1
+Pull=never
+UserNS=keep-id:uid=0,gid=0
+User=0:0
+PodmanArgs=--pid=private
+ReadOnly=true
+DropCapability=all
+AddCapability=SYS_ADMIN SETUID SETGID SETPCAP CHOWN DAC_OVERRIDE FOWNER
+NoNewPrivileges=true
+SeccompProfile=%h/.local/share/autoworker/worker-seccomp.json
+Network=autoworker-egress.network
+Network=autoworker-private.network
+Environment=PGHOST=postgres PGDATABASE=autoworker PGUSER=autoworker_worker
+Environment=AUTOWORKER_PG_PASSWORD_FILE=/run/secrets/autoworker-worker-db AUTOWORKER_CONFIG_DIR=/config AUTOWORKER_SKILL_STORE=/skill-store
+Environment=AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json AUTOWORKER_GITLAB_SECRETS=/run/autoworker-gitlab AUTOWORKER_MODEL_SECRETS=/run/autoworker-models
+Environment=AUTOWORKER_RUNTIME_DIR=/var/lib/autoworker
+Secret=autoworker-worker-db,mode=0400
+Volume=autoworker-runtime.volume:/var/lib/autoworker
+Volume=%h/.local/share/autoworker/config.git:/config:ro,z
+Volume=%h/.local/share/autoworker/skill-store:/skill-store:rw,z
+Volume=%h/.local/share/autoworker/trust:/run/autoworker-trust:ro,z
+Volume=%h/.local/share/autoworker/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z
+Volume=%h/.local/share/autoworker/secrets/models:/run/autoworker-models:ro,z
+HealthCmd=["node","/opt/autoworker/app/src/runtime/services.js","worker-health"]
+HealthInterval=10s
+HealthTimeout=8s
+HealthRetries=6
+HealthStartPeriod=120s
+Notify=healthy
+StopTimeout=45
+
+[Service]
+Restart=always
+RestartSec=5s
+TimeoutStartSec=300
+TimeoutStopSec=60

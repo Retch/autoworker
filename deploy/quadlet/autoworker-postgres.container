@@ -1,0 +1,25 @@
+[Unit]
+Description=Autoworker PostgreSQL
+
+[Container]
+Image=docker.io/library/postgres:17-bookworm
+UserNS=keep-id:uid=0,gid=0
+User=0:0
+Network=autoworker-private.network
+NetworkAlias=postgres
+Environment=POSTGRES_DB=autoworker POSTGRES_USER=postgres POSTGRES_PASSWORD_FILE=/run/secrets/autoworker-postgres-db
+Secret=autoworker-postgres-db,mode=0400
+Secret=autoworker-dispatcher-db,uid=999,gid=999,mode=0400
+Secret=autoworker-worker-db,uid=999,gid=999,mode=0400
+Volume=autoworker-postgres.volume:/var/lib/postgresql/data
+Volume=%h/.local/share/autoworker/postgres-init.sh:/docker-entrypoint-initdb.d/00-autoworker.sh:ro,z
+HealthCmd=["pg_isready","-h","127.0.0.1","-U","postgres","-d","autoworker"]
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=12
+Notify=healthy
+
+[Service]
+Restart=always
+RestartSec=5s
+TimeoutStartSec=300

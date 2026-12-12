@@ -1,0 +1,4 @@
+[Network]
+NetworkName=autoworker-private
+Driver=bridge
+Internal=true

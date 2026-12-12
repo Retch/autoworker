@@ -1,0 +1,42 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "runner"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "runner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["transport", "command", "args"],
+      "properties": {
+        "transport": { "const": "acp-stdio" },
+        "command": { "const": "npx" },
+        "args": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "additionalItems": false,
+          "items": [
+            { "const": "--yes" },
+            { "const": "--package=@opencode/cli@2.5.1" },
+            { "const": "--" },
+            { "const": "opencode" },
+            { "const": "acp" }
+          ]
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "codingDeadlineSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 1200 },
+        "queueHeartbeatSeconds": { "type": "integer", "minimum": 10, "maximum": 2147483647, "default": 30 },
+        "queueExpirySeconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 1800 },
+        "cancellationPollSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 2 },
+        "approvalPollSeconds": { "type": "integer", "minimum": 1, "maximum": 2147483647, "default": 30 }
+      }
+    }
+  }
+}
