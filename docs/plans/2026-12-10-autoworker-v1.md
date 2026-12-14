@@ -27,6 +27,7 @@
 
 - **Work item:** Start when an authorized person creates an open issue with `agent:ready` or adds that label to an open issue. A move into a label-backed GitLab board column is covered by the label change. Reordering within a column is not an approval event. A separate configured rule can react to relevant edits, such as a changed description; unrelated edits do not create work.
 - **Review and mentions:** Authorized comments on a bot-owned open MR may request a follow-up change or ask a question. `@autoworker explain …` requests a reply only; `@autoworker fix …` requests a code change. Support these mentions on the linked ticket and on the bot MR. A fix without approval gets an explanation instead of a push. Ambiguous feedback gets a clarifying reply. Ignore system notes, the bot's own comments, and comment edits in V1.
+- **Internal notes:** Ignore internal GitLab notes on issues and merge requests before workflow normalization. Authoritative API reads must reject internal targets before receipts, approval lookup, job enqueue, prompt construction, and publication; internal notes never enter discussion history or reply-marker reconciliation. Fail closed when visibility is missing or malformed rather than inferring that a note is public; consequently, public notes in GitLab responses without either explicit visibility flag cannot be processed. Public notes with explicit visibility remain eligible, including in a discussion that also contains internal notes.
 - **Withdrawal:** Removing the approval label, closing the issue, or disabling or repointing the binding revokes the existing authorization. Reopening or re-adding the label must never resurrect the old job. A newly authorized run gets a new approval generation and its own delay. Answers that do not change code can still be given when otherwise authorized.
 - **Scheduling:** Set `notBefore` when an approval-dependent job is enqueued, using the delay in its configuration revision. Retries do not restart the approval delay, and later changes to `approval.waitSeconds` affect new jobs only. Clear authenticated revocations are recorded immediately, outside the coding queue.
 - **Publication:** Use a stable bot branch per source issue and target repository. Check the current MR and branch before updating. If a human moved the branch, stop and report a conflict; do not force-push. If there is no diff, report the outcome without creating an empty MR. Record test results as passed, failed, or not run. For the pilot, a failed configured check blocks push; a source with no configured check explicitly reports `not_run`.
@@ -72,6 +73,7 @@ For a remote skill, `latest` means the tip of the upstream repository's default 
 5. A YAML edit silently broadens access or routes a queued write to a different project; activation and publication reject the unsafe transition (Tasks 1 and 4).
 6. Upstream updates a `latest` skill or the target checkout contains a same-named skill; the job uses the exact approved content, or fails explicitly if it cannot be prepared (Tasks 5 and 6).
 7. Cancel a stuck ACP process and its descendants without stopping the worker; verify that the next job gets a clean worktree and that the ACP user cannot read worker secrets (Tasks 6 and 10).
+8. Internal GitLab notes on issues and merge requests never trigger work, enter agent context, or receive replies, including notes written by authorized users. Verify ingress redaction, authoritative API checks after a public webhook, mixed public/internal discussions, reply-marker handling, queued-job revalidation, and final publication preflight.
 
 ## Task 1: Versioned configuration and repository foundation
 
@@ -87,7 +89,7 @@ For a remote skill, `latest` means the tip of the upstream repository's default 
 
 ## Task 2: Provider contract and GitLab adapter
 
-**Files:** `src/providers/{contracts,registry}.ts`, `src/providers/gitlab/{webhook,client,adapter}.ts`, `tests/providers/gitlab.test.ts`, `tests/support/fake-provider.ts`.
+**Files:** `src/providers/{contracts,registry}.ts`, `src/providers/gitlab/{webhook,client,adapter}.ts`, `tests/providers/{gitlab,gitlab-internal-notes}.test.ts`, `tests/support/fake-provider.ts`.
 
 **Contracts:** `WorkItemProvider` exposes `verifyDelivery`, `normalizeEvent` and `loadWorkItem`. `ReviewProvider` exposes `loadReview`, `findOpenReviewByBranch`, `createDraftReview` and `findOrReplyToThread`. Shared `NormalizedEvent` variants include `work_item.created`, `work_item.updated`, `work_item.closed`, `work_item.comment.created` and `review.comment.created`; carry actor, stable provider refs, and fields needed for policy. Unknown or unsupported event actions produce an ignored outcome.
 
@@ -160,11 +162,11 @@ For a remote skill, `latest` means the tip of the upstream repository's default 
 
 ## Task 8: Review feedback and mentions
 
-**Files:** `src/workflows/review.ts`, `src/worker/context.ts`, `tests/integration/review.test.ts`.
+**Files:** `src/workflows/review.ts`, `src/worker/context.ts`, `tests/integration/review.test.ts`, `tests/workflows/internal-notes.test.ts`, `tests/worker/internal-note-context.test.ts`.
 
 **Contracts:** `buildReviewTask(event, linkedWorkItem): ReviewTask | IgnoredReason` identifies answer-only, code-change or clarify intent. `loadTaskContext(job): Promise<TaskContext>` fetches the latest work item, MR head, relevant thread, and diff position when available.
 
-- [ ] Write `explain_responds_without_branch_changes`, `fix_updates_same_review_and_replies_in_thread`, `unapproved_fix_explains_without_running_a_writer`, `ambiguous_feedback_requests_clarification`, and `ignores_bot_system_edited_and_duplicate_comments`.
+- [ ] Write `explain_responds_without_branch_changes`, `fix_updates_same_review_and_replies_in_thread`, `unapproved_fix_explains_without_running_a_writer`, `ambiguous_feedback_requests_clarification`, and `ignores_bot_system_edited_and_duplicate_comments`. Internal-note regressions must cover authorized internal fixes with live approval, public webhooks whose API note is internal, and a public control that still processes.
 - [ ] Run `npm test -- tests/integration/review.test.ts` and confirm the expected failures.
 - [ ] Route explicit mention commands without model-based routing. For unadorned comments on bot-owned MRs, prepare an answer or change request; ask for clarification when ambiguous. Authorize the actor before queueing work. Use the latest MR branch and fresh ACP session for changes rather than assuming a previous session exists. Keep an answer-only job from publishing edits and use the original thread when one exists. Reuse approval, serialization and publication recovery for follow-up commits.
 - [ ] Rerun the tests with concurrent comments and an MR closed before push. Confirm the same MR receives any valid update. Commit after review.
@@ -198,6 +200,7 @@ For a remote skill, `latest` means the tip of the upstream repository's default 
   - Run a profile with one local required skill and one remote optional skill. Change the remote skill upstream and verify that the active revision and a retry still receive the original bundle. Refresh and activate the lock and verify that a new job receives the updated bundle.
   - Redeliver an accepted webhook and interrupt the worker just after push. Recovery creates or discovers exactly one draft MR and leaves accurate publication state.
   - Change the remote MR branch between checkout and publication. Autoworker preserves the human commit and reports a conflict.
+  - Create internal notes on an issue and an MR, including one by an authorized user. Confirm ingress stores no note body and queues nothing; confirm an internal note found after a public webhook blocks receipts, approval lookup, agent context, and publication. In a mixed discussion, public notes remain ordered and eligible, while internal originals and reply markers receive no automated response.
 - [ ] Keep live acceptance pending when credentials or a suitable GitLab instance are unavailable; automated tests do not substitute for that result. Commit deployment work after review.
 
 ## V2 boundary

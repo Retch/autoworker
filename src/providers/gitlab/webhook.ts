@@ -8,6 +8,7 @@ import {
   type RawDelivery,
   type VerifiedDelivery,
 } from "../contracts.js";
+import { isInternalNote } from "./note-visibility.js";
 
 export function record(value: unknown): Payload | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Payload : undefined;
@@ -144,6 +145,13 @@ export function normalizeEvent(source: SourceConfig, payload: Payload): Normaliz
     if (attributes.author_id !== userId) throw new DeliveryError("INVALID_DELIVERY");
   }
   if (!positiveId(userId)) throw new DeliveryError("INVALID_DELIVERY");
+  if (payload.object_kind === "note") {
+    try {
+      if (isInternalNote(attributes)) return { kind: "ignored", reason: "INTERNAL_NOTE" };
+    } catch {
+      throw new DeliveryError("INVALID_DELIVERY");
+    }
+  }
   const project = { sourceId: source.id, projectId: source.projectId };
   const occurredAt = type
     ? attributes.actioned_at ?? attributes.updated_at ?? attributes.created_at

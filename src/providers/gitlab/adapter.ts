@@ -18,6 +18,7 @@ import type {
   WorkItemRef,
 } from "../contracts.js";
 import { GitLabClient, type GitLabBotAccess, type GitLabConnection } from "./client.js";
+import { isInternalNote } from "./note-visibility.js";
 import { normalizeEvent, positiveId, record, verifyDelivery } from "./webhook.js";
 
 function object(value: unknown): Payload {
@@ -74,6 +75,7 @@ function noteFrom(source: SourceConfig, value: unknown): ThreadNote {
     author: { sourceId: source.id, userId: author.id, username: typeof author.username === "string" ? author.username : undefined },
     body: note.body,
     system: note.system === true,
+    internal: isInternalNote(note),
     edited: updated > created,
     position: record(note.position),
   };
@@ -88,7 +90,7 @@ function threadFrom(source: SourceConfig, subject: WorkItemRef | ReviewRef, valu
     id: thread.id,
     subject,
     individualNote: thread.individual_note === true,
-    notes: thread.notes.map(note => noteFrom(source, note)),
+    notes: thread.notes.map(note => noteFrom(source, note)).filter(note => !note.internal),
   };
 }
 
@@ -182,6 +184,7 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     const path = `${api.projectPath}/${collection}/${subject.iid}`;
     let original: { thread: ReviewThread; note: ThreadNote } | undefined;
     let existing: ThreadNote | undefined;
+    let internalOriginal = false;
     const marker = operation.kind === "load" ? undefined : `<!-- autoworker:${operation.marker} -->`;
     if (operation.kind !== "load" && !/^[a-zA-Z0-9_:-]{1,128}$/u.test(operation.marker)) {
       throw new Error("Invalid Autoworker reply marker.");
@@ -189,18 +192,26 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     for await (const page of api.pages(`${path}/discussions`)) {
       for (const value of page) {
         const thread = threadFrom(source, subject, value);
-        for (const note of thread.notes) {
+        const apiThread = object(value);
+        for (const rawNote of apiThread.notes as unknown[]) {
+          const note = noteFrom(source, rawNote);
           if (note.id === noteId) {
-            if (operation.kind === "load") return { kind: "thread", thread, note };
-            original = { thread, note };
+            if (note.internal) {
+              internalOriginal = true;
+            } else {
+              if (operation.kind === "load") return { kind: "thread", thread, note };
+              original = { thread, note };
+            }
           }
-          if (marker && !note.system && note.author.userId === source.policy.botUserId && note.body.split(/\r?\n/u).includes(marker)) {
+          if (marker && !note.internal && !note.system && note.author.userId === source.policy.botUserId &&
+              note.body.split(/\r?\n/u).includes(marker)) {
             if (existing && existing.id !== note.id) throw new Error("Multiple GitLab notes match the reply marker.");
             existing = note;
           }
         }
       }
     }
+    if (internalOriginal && operation.kind !== "find_reply") return { kind: "thread_not_found" };
     if (existing) return { kind: "reply", note: existing, existing: true };
     if (operation.kind === "find_reply") return { kind: "reply_not_found" };
     if (operation.kind === "load" || !original) return { kind: "thread_not_found" };

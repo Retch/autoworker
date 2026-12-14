@@ -89,7 +89,10 @@ export type NormalizedEvent =
 
 export type Normalization =
   | { kind: "event"; event: NormalizedEvent }
-  | { kind: "ignored"; reason: "UNSUPPORTED_EVENT" | "UNSUPPORTED_ACTION" | "SYSTEM_NOTE" | "BOT_COMMENT" };
+  | {
+      kind: "ignored";
+      reason: "UNSUPPORTED_EVENT" | "UNSUPPORTED_ACTION" | "SYSTEM_NOTE" | "BOT_COMMENT" | "INTERNAL_NOTE";
+    };
 
 export interface Review {
   ref: ReviewRef;
@@ -118,6 +121,7 @@ export interface ThreadNote {
   author: ActorRef;
   body: string;
   system: boolean;
+  internal: boolean;
   edited?: boolean;
   position?: Payload;
 }

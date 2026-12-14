@@ -19,6 +19,8 @@ Autoworker V1 routes authorized GitLab issue and review events to a single
 OpenCode ACP worker. Changes go to a bot branch and draft merge request for
 human review.
 
+**Internal GitLab notes.** Autoworker V1 ignores internal GitLab notes on issues and merge requests. Internal notes never trigger workflows, are excluded from agent context, and receive no automated replies. This also applies to internal notes written by authorized users. Public comments in the same discussion remain eligible for normal processing.
+
 ## Author configuration
 
 Start with [the GitLab example](examples/config/), the

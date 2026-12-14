@@ -95,6 +95,29 @@ pinned package are pending runtime verification.
   and worker check the current note author and body; edited notes do not grant
   consent. Replies use the original discussion when available.
 
+## Internal GitLab notes
+
+- At ingress, inspect note-level `object_attributes.internal` and the legacy
+  `confidential` flag. Either positive flag makes the note internal. Ignore
+  internal notes before constructing a normalized comment. Store only delivery
+  metadata and the ignored reason: do not retain the payload body or enqueue an
+  event. Keep authentication, project, system-note, and bot checks in force.
+- Treat the GitLab API note visibility as authoritative when an accepted
+  comment is loaded. Accept only explicit boolean visibility (`internal` or
+  legacy `confidential`); reject notes with no explicit visibility flag or
+  malformed supplied flags rather than inferring that the note is public. This
+  fails closed: public notes in GitLab responses without either explicit flag
+  cannot be processed. Recheck before writing a comment receipt, looking up
+  follow-up approval, or enqueueing a job. This catches a public webhook whose
+  live API note is internal.
+- Discussion history contains public notes only, in their original order.
+  Remove internal notes before constructing agent context and before applying
+  the twelve-note history limit. Never serialize an unfiltered discussion.
+- The worker reloads and authorizes the primary comment before prompt creation.
+  Publication preflight reloads it again before a push or reply. An internal
+  target blocks the job; it is not eligible for an automated reply. Internal
+  bot notes also cannot satisfy reply-marker reconciliation.
+
 ## CLI and deployment handoff
 
 - The migration owner applies `migrateRuntime`, including migrations 003 and

@@ -39,6 +39,7 @@ export function replyMarker(binding: ResolvedBinding, job: JobRecord): string {
 export async function loadAuthorizedComment(job: JobRecord, binding: ResolvedBinding, providers: ProviderRegistry) {
   const { source, ref } = commentTarget(binding, job);
   const result = await providers.get(source.provider).findOrReplyToThread(source, ref, { kind: "load" });
+  if (result.kind === "thread" && result.note.internal) throw new JobBlocked("COMMENT_INTERNAL");
   if (result.kind !== "thread" || result.note.id !== ref.noteId || result.note.system || result.note.edited ||
       result.note.author.sourceId !== source.id || result.note.author.userId !== job.commentActorId ||
       !authorizedComment(source, result.note.author.userId) || commentDigest(result.note.body) !== job.commentBodySha) {
@@ -82,6 +83,7 @@ export async function loadTaskContext(
 
 export function taskPrompt(job: JobRecord, context: TaskContext): string {
   const { item, review, comment } = context;
+  if (comment?.note.internal) throw new JobBlocked("COMMENT_INTERNAL");
   const task = job.action === "implement" ? "Implement the approved work item in the checkout."
     : job.action === "follow_up" ? "Address the approved feedback in the checkout."
     : "Answer the comment using the checkout. Do not edit files.";
@@ -91,7 +93,7 @@ export function taskPrompt(job: JobRecord, context: TaskContext): string {
     comment: comment && {
       body: comment.note.body.slice(0, 12000),
       position: comment.note.position,
-      thread: comment.thread.notes.filter(note => !note.system && note.id !== comment.note.id)
+      thread: comment.thread.notes.filter(note => !note.system && !note.internal && note.id !== comment.note.id)
         .slice(-12).map(note => ({ author: note.author.username, body: note.body.slice(0, 2400) })),
     },
   })}`;

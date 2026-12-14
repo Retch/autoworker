@@ -109,6 +109,9 @@ export async function enqueueReviewTask(
   }
   const thread = await deps.providers.get(source.provider).findOrReplyToThread(source,
     { subject, noteId: event.comment.id }, { kind: "load" });
+  if (thread.kind === "thread" && thread.note.internal) {
+    return { state: "ignored", reasonCode: "COMMENT_INTERNAL" };
+  }
   if (thread.kind !== "thread" || thread.note.id !== event.comment.id || thread.note.system || thread.note.edited ||
       thread.note.author.userId !== event.actor.userId ||
       thread.note.author.sourceId !== source.id || thread.note.body !== event.comment.body) {
