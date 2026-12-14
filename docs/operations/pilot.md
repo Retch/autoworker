@@ -7,15 +7,13 @@ needed for the pilot; protect other branch patterns and require human review
 to merge. Configure an explicit target repository and a check command that
 can run with the worker image's tooling, if the pilot requires a check.
 
-## Host and namespace requirements
+## Host and user-namespace requirements
 
 Use a dedicated, unprivileged Linux account with rootless Podman and
 `podman-compose` 1.5.0 or newer. For Quadlet, use cgroup v2 and a Podman
-version whose user generator supports `Notify=healthy`, `SeccompProfile` and
-`UserNS=keep-id`.
-Use an OCI runtime and a host security policy that permit nested PID
-namespaces. See [worker boundaries](worker-boundaries.md) for how the
-supervisor uses them.
+version whose user generator supports `Notify=healthy` and `UserNS=keep-id`.
+See [worker boundaries](worker-boundaries.md) for the worker's best-effort
+process cleanup behavior.
 
 Before provisioning, inspect the host as the service account:
 
@@ -25,29 +23,15 @@ podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}'
 getsubids "$(id -un)"
 getsubids -g "$(id -un)"
 podman unshare cat /proc/self/uid_map /proc/self/gid_map
-sysctl user.max_user_namespaces user.max_pid_namespaces
+sysctl user.max_user_namespaces
 ```
 
-Use Linux 5.3 or later and subordinate UID and GID allocations large enough
-to map container IDs 999 (PostgreSQL) and 12001 (ACP); a normal 65,536-ID
-allocation suffices. Where applicable, check distribution policy for
-unprivileged user namespaces and host LSM restrictions. Start Podman without
-`sudo`. Both deployments map the service account to container UID/GID 0 with
-`keep-id:uid=0,gid=0`. Only the worker gets the capabilities needed to create
-the contained PID namespace, drop privileges, and manage its checkouts. It
-has a private PID namespace and a read-only image root. Do not mount an engine
-socket or switch to rootful, privileged, or unconfined operation if the host
-rejects the namespace.
-
-Produce the worker-only seccomp profile from the vendor's default-deny
-Podman profile. The usual Fedora path is `/usr/share/containers/seccomp.json`;
-use the matching vendor file on other distributions. This keeps the vendor
-baseline, removes allow rules enabled by `CAP_SYS_ADMIN` and unused mount
-and namespace-management calls, and admits exactly
-`unshare(CLONE_NEWPID)` and `pidfd_open(..., 0)` for the supervisor. Refresh it
-when the vendor policy changes. If a host LSM still denies the isolated
-launch, use a supported host or have the administrator review the specific
-denial for this service.
+Subordinate UID and GID allocations must be large enough to map container IDs
+999 (PostgreSQL) and 12001 (ACP); a normal 65,536-ID allocation suffices. Start
+Podman without `sudo`. Both deployments map the service account to container
+UID/GID 0 with `keep-id:uid=0,gid=0`. The worker has a private container PID
+namespace and a read-only image root. Do not mount an engine socket or switch
+to rootful or privileged operation.
 
 ## Prepare persistent inputs and credentials
 
@@ -60,7 +44,6 @@ state="$HOME/.local/share/autoworker"
 umask 077
 mkdir -p "$state"/{trust,skill-store,secrets/{dispatcher-gitlab,worker-gitlab,webhooks,models}}
 git init --bare "$state/config.git"
-python3 deploy/worker-seccomp.py /usr/share/containers/seccomp.json > "$state/worker-seccomp.json"
 ```
 
 Use `git init --bare` only for first setup. The bare repository is mounted
@@ -267,8 +250,8 @@ secrets necessary for its probes:
 ```bash
 podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 --pid=private \
   --read-only --tmpfs /var/lib/autoworker:rw,exec,nosuid,nodev,mode=0755 \
-  --cap-drop=ALL --cap-add=SYS_ADMIN,SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER \
-  --security-opt no-new-privileges --security-opt "seccomp=$state/worker-seccomp.json" \
+  --cap-drop=ALL --cap-add=SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER \
+  --security-opt no-new-privileges \
   --network autoworker-egress --network autoworker-private \
   --entrypoint /usr/local/bin/autoworker --secret autoworker-worker-db,mode=0400 \
   -e PGHOST=postgres -e PGDATABASE=autoworker -e PGUSER=autoworker_worker \
@@ -316,9 +299,9 @@ positive integer seconds to the service's environment:
 An unconfirmed runner stop forces the whole worker container to exit within
 35 seconds, even if its queue and database have already closed. The deadline
 also covers teardown failures during a signal-driven shutdown. The service
-restarts the worker with a fresh PID namespace. If the failure persists,
-pause intake, inspect the rootless host and volume, and replace the container
-using the same mounts. In Compose use
+restarts the worker with a fresh container PID namespace. If the failure
+persists, pause intake, inspect the rootless host and volume, and replace the
+container using the same mounts. In Compose use
 `podman-compose up -d --no-deps --force-recreate worker`; in Quadlet use
 `systemctl --user restart autoworker-worker.service`. An unresolved publication
 fences the repository. Inspect its durable record and the authoritative

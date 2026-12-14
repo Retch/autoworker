@@ -37,7 +37,7 @@ export async function runCheck(
   child.stderr.resume();
   try {
     const [code] = await once(child, "exit", { signal });
-    if (code === 126) throw new RunnerError("CHECK_SUPERVISOR_OR_COMMAND_UNAVAILABLE");
+    if (code === 126) throw new RunnerError("CHECK_COMMAND_UNAVAILABLE");
     return code === 0;
   } finally {
     await stopAgent(child);

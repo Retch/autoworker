@@ -228,7 +228,7 @@ async function service(role: "dispatcher" | "worker"): Promise<void> {
       process.exitCode = 1;
     } finally {
       if (dispatcher) clearTimeout(exitDeadline);
-      // pg-boss and PG can finish closing before the supervisor exits.
+      // pg-boss and PG may finish closing before the worker process exits.
       // A regular worker shutdown can exit naturally; a late failure re-refs this deadline.
       else if (!runnerCleanupUnconfirmed) exitDeadline?.unref();
       process.removeListener("SIGTERM", onSignal);

@@ -1,8 +1,3 @@
-FROM registry.fedoraproject.org/fedora:45 AS launcher
-RUN dnf -y install gcc glibc-devel && dnf clean all
-COPY containers/agent-supervisor.c /build/agent-supervisor.c
-RUN gcc -O2 -Wall -Wextra -Werror -o /build/agent-supervisor /build/agent-supervisor.c
-
 FROM registry.fedoraproject.org/fedora:45 AS worker-base
 RUN dnf -y install nodejs26-bin nodejs26-npm-bin git-core util-linux shadow-utils ca-certificates && dnf clean all
 
@@ -28,7 +23,6 @@ RUN HOME=/opt/autoworker/npm-seed npm_config_cache=/opt/autoworker/npm-seed \
 
 USER 0:0
 RUN chown -R 0:0 /opt/autoworker/npm-seed && chmod 0755 /opt/autoworker/npm-seed
-COPY --from=launcher --chmod=0755 /build/agent-supervisor /usr/local/libexec/autoworker-agent-supervisor
 COPY --chmod=0755 src/runner/git-credential.mjs /usr/local/libexec/autoworker-git-credential
 COPY --chmod=0755 containers/git-hooks/pre-push /usr/local/libexec/autoworker-hooks/pre-push
 WORKDIR /opt/autoworker/app

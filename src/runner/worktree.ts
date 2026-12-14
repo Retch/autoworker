@@ -251,7 +251,7 @@ export class Worktrees {
     }
   }
 
-  /** After ACP namespace teardown, erase its home/config before a check can run as the same UID. */
+  /** After the ACP process exits, erase its home/config before a check can run as the same UID. */
   async finishEditing(worktree: JobWorktree): Promise<void> {
     for (const name of ["home", "managed"]) {
       await rm(join(worktree.runtimePath, name), { recursive: true, force: true });

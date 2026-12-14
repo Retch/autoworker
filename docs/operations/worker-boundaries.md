@@ -8,34 +8,24 @@ for ACP and a private container PID namespace. The container should terminate
 if its worker entrypoint dies. Do not share the host PID namespace or mount a
 container-engine socket.
 
-The trusted supervisor needs Linux 5.3 or later for `pidfd_open`, and
-`CAP_SYS_ADMIN` **inside the container's user namespace** for
-`unshare(CLONE_NEWPID)`. The host's namespace policy and the worker's OCI
-seccomp profile must allow that call and `pidfd_open`. The trusted process also
-needs the normal capabilities for setting UID/GID, dropping the capability
-bounding set (`CAP_SETPCAP`), and managing worker-owned checkout files. Keep
-seccomp enabled; if the host or runtime disallows nested PID namespaces, the
-runner fails rather than falling back to process-group cleanup. The
-[pilot guide](pilot.md#host-and-namespace-requirements) documents the shared
-Compose and Quadlet seccomp policy and capability set.
+The worker starts ACP through `setpriv`, which clears supplementary groups and
+all capability sets, prevents further privilege gains, and runs it as UID/GID
+12001. ACP runs in its own process group. On stop, the worker sends `SIGTERM`,
+then `SIGKILL` if needed. If the direct runner still does not exit, preserve its
+checkout, mark cleanup unconfirmed, and replace the worker container.
 
-`containers/agent-supervisor.c` forks a trusted PID 1 into a fresh namespace.
-It closes the worker's stop pipe before launching `setpriv`, which clears
-supplementary groups and all capability sets, prevents further privilege gains,
-and runs `npx` as UID/GID 12001. OpenCode and its descendants can call `setsid`
-and `setpgid`. In the pinned source, the private server calls `setsid` in
-[`crates/service/src/spawn.rs`](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli-rs/crates/service/src/spawn.rs#L108-L133).
-Linux [kills all namespace members on PID 1 exit](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html).
-On cancellation the worker sends ACP `session/cancel`, then closes the stop
-pipe. The outer supervisor kills and reaps namespace PID 1; the worker waits
-up to three seconds for confirmation. On unconfirmed cleanup, preserve the
-checkout and stop launching further ACP runs in that worker process.
+This is best-effort cleanup, not a process-tree guarantee: OpenCode can detach
+children into another session, beyond the process group's signals. Replacing
+the whole container is the fallback when the direct runner will not exit; it
+also terminates processes left in that container. The worker needs the normal
+capabilities for setting UID/GID, dropping the capability bounding set
+(`CAP_SETPCAP`), and managing worker-owned checkout files.
 
-The nested namespace shares the container's filesystem and `/proc` mount. Keep
-PostgreSQL and GitLab credentials in the trusted worker environment or
-worker-only files; secrets and the Git cache must be inaccessible to UID 12001.
-Pass only the selected model's credential to ACP and allow its bare provider
-ID in both `provider.use` and `integration.use`. The [pinned ACP catalog](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli-rs/crates/acp/src/config_option.rs)
+The container shares its filesystem and `/proc` mount. Keep PostgreSQL and
+GitLab credentials in the trusted worker environment or worker-only files;
+secrets and the Git cache must be inaccessible to UID 12001. Pass only the
+selected model's credential to ACP and allow its bare provider ID in both
+`provider.use` and `integration.use`. The [pinned ACP catalog](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli-rs/crates/acp/src/config_option.rs)
 advertises base model IDs in `model.currentValue` and variants separately in
 `effort.currentValue`. Rootless support, confinement, and behavior of the
 pinned package are pending runtime verification.
@@ -80,8 +70,8 @@ pinned package are pending runtime verification.
   conflict without treating it as an unknown push. The worktree cannot
   configure or replace the hook.
 - Freeze the candidate before running checks. Launch the configured argv in
-  the private PID namespace as UID/GID 12001, without the model key, GitLab PAT,
-  or database credentials. After ACP namespace teardown, erase its home and
+  its own process group as UID/GID 12001, without the model key, GitLab PAT,
+  or database credentials. After the ACP process exits, erase its home and
   managed configuration before creating a fresh check home and XDG paths.
   Checks run from a clean checkout of the candidate; the old checkout is
   inaccessible to their UID, and changes made by the check are not published.

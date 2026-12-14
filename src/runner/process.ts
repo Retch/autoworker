@@ -28,13 +28,12 @@ export function assertRunnerAvailable(): void {
 
 export function spawnUnprivileged(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
   assertRunnerAvailable();
-  const child = spawn("/usr/local/libexec/autoworker-agent-supervisor", ["/usr/bin/setpriv",
+  const child = spawn("/usr/bin/setpriv", [
     `--reuid=${ACP_UID}`, `--regid=${ACP_GID}`, "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
     "--bounding-set=-all", "--no-new-privs", "--", command, ...args,
   ], {
-    cwd, detached: true, shell: false, stdio: ["pipe", "pipe", "pipe", "pipe"], env,
+    cwd, detached: true, shell: false, stdio: ["pipe", "pipe", "pipe"], env,
   }) as ChildProcessWithoutNullStreams;
-  child.stdio[3]?.on("error", () => child.stdio[3]?.destroy());
   return child;
 }
 
@@ -153,28 +152,54 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
   return { subprocess, managed, required };
 }
 
-/** The supervisor exits normally only after Linux reaps the private PID namespace. */
+function exited(child: ChildProcessWithoutNullStreams): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+async function waitForExit(child: ChildProcessWithoutNullStreams, milliseconds: number): Promise<boolean> {
+  if (exited(child)) return true;
+  const timeout = new AbortController();
+  let onExit: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      new Promise<boolean>(resolve => {
+        onExit = () => resolve(true);
+        child.once("exit", onExit);
+        if (exited(child)) resolve(true);
+      }),
+      delay(milliseconds, false, { signal: timeout.signal }),
+    ]);
+  } finally {
+    timeout.abort();
+    if (onExit) child.off("exit", onExit);
+  }
+}
+
+function signalProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  if (!child.pid) throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
+  try {
+    process.kill(-child.pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
+      throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
+    }
+  }
+}
+
+/** Best-effort process-group cleanup; an unresponsive runner requires replacing the worker container. */
 export async function stopAgent(child: ChildProcessWithoutNullStreams): Promise<void> {
   child.stdin.end();
-  child.stdio[3]?.destroy();
-  const timeout = new AbortController();
-  let onExit: ((code: number | null) => void) | undefined;
   try {
     if (!child.pid) return;
-    if (!child.signalCode && child.exitCode !== null && child.exitCode !== 125) return;
-    if (child.signalCode || child.exitCode === 125) throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
-    const exited = new Promise<boolean>(resolve => {
-      onExit = code => resolve(code !== null && code !== 125);
-      child.once("exit", onExit);
-    });
-    if (await Promise.race([exited, delay(3_000, false, { signal: timeout.signal })])) return;
+    signalProcessGroup(child, "SIGTERM");
+    await waitForExit(child, 1_000);
+    signalProcessGroup(child, "SIGKILL");
+    if (await waitForExit(child, 2_000)) return;
     throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
   } catch (error) {
     cleanupUnconfirmed = true;
     throw error;
   } finally {
-    timeout.abort();
-    if (onExit) child.off("exit", onExit);
     child.stdin.destroy();
     child.stdout.destroy();
     child.stderr.destroy();

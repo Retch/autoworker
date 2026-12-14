@@ -88,10 +88,9 @@ services:
     pid: private
     read_only: true
     cap_drop: [ALL]
-    cap_add: [SYS_ADMIN, SETUID, SETGID, SETPCAP, CHOWN, DAC_OVERRIDE, FOWNER]
+    cap_add: [SETUID, SETGID, SETPCAP, CHOWN, DAC_OVERRIDE, FOWNER]
     security_opt:
       - no-new-privileges
-      - seccomp=${HOME}/.local/share/autoworker/worker-seccomp.json
     restart: unless-stopped
     stop_grace_period: 45s
     environment:

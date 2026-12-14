@@ -11,9 +11,8 @@ User=0:0
 PodmanArgs=--pid=private
 ReadOnly=true
 DropCapability=all
-AddCapability=SYS_ADMIN SETUID SETGID SETPCAP CHOWN DAC_OVERRIDE FOWNER
+AddCapability=SETUID SETGID SETPCAP CHOWN DAC_OVERRIDE FOWNER
 NoNewPrivileges=true
-SeccompProfile=%h/.local/share/autoworker/worker-seccomp.json
 Network=autoworker-egress.network
 Network=autoworker-private.network
 Environment=PGHOST=postgres PGDATABASE=autoworker PGUSER=autoworker_worker
