@@ -40,14 +40,34 @@ export function matchesFilter(event: NormalizedEvent, filter: EventFilter): bool
 }
 
 export function matchesChangedField(event: NormalizedEvent, filter: EventFilter): boolean {
-  if (!("changes" in event)) return false;
   const keys = path(filter.path);
+
+  // The normalized label delta is an explicit trigger surface, unlike a label
+  // membership filter, which describes only the issue's current state.
+  if (keys.length === 1 && keys[0] === "labelsAdded") {
+    return filter.op === "added" && matchesFilter(event, filter);
+  }
+  if (!("changes" in event)) return false;
+
+  const isLabelField = (keys[0] === "workItem" && keys[1] === "labels") ||
+    (keys[0] === "changes" && keys[1] === "labels") ||
+    (keys[0] === "raw" && (
+      keys[1] === "labels" ||
+      (keys[1] === "changes" && keys[2] === "labels") ||
+      (keys[1] === "object_attributes" && keys[2] === "labels")
+    ));
+  if (isLabelField) {
+    // Keep only explicit additions as triggers. matchesFilter retains the
+    // path-specific addition semantics, and raw label objects do not compare
+    // equal to normalized label-name strings.
+    return filter.op === "added" && matchesFilter(event, filter);
+  }
+
   const field = keys[0] === "changes" ? keys[1]
     : keys[0] === "raw" && (keys[1] === "changes" || keys[1] === "object_attributes") ? keys[2]
     : keys[0] === "workItem" ? keys[1] : undefined;
   if (!field || ["relative_position", "position", "updated_at", "updated_by_id", "last_edited_at",
     "last_edited_by_id", "state", "state_id"].includes(field)) return false;
-  if (field === "labels") return event.labelsAdded.length + event.labelsRemoved.length > 0;
   const change = at(event.changes, [field]);
   return change !== undefined && at(change, ["previous"]) !== at(change, ["current"]);
 }
