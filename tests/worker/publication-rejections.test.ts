@@ -330,6 +330,162 @@ describe("publication rejection settlement", () => {
   });
 
   it.each([
+    {
+      name: "candidate without a confirmed push",
+      initialPublication: publication({
+        expectedSha: null, candidateSha, pushedSha: null, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      effects: ["push", "draft"],
+    },
+    {
+      name: "adopted head with a newer candidate",
+      initialPublication: publication({
+        expectedSha: sha, candidateSha, pushedSha: sha, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      effects: ["push", "draft"],
+    },
+    {
+      name: "confirmed push without a draft",
+      initialPublication: publication({
+        candidateSha: null, pushedSha: sha, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      effects: ["draft"],
+    },
+    {
+      name: "linked push with an outstanding reply",
+      initialPublication: publication({
+        candidateSha: sha, pushedSha: sha, reviewIid: 13,
+        replyMarker: "reply:active-order", replyNoteId: null,
+      }),
+      effects: ["reply"],
+    },
+    {
+      name: "confirmed reply only",
+      initialPublication: publication({
+        candidateSha: null, pushedSha: null, reviewIid: null, replyMarker: "reply:already-done",
+        replyNoteId: 88,
+      }),
+      effects: [],
+    },
+  ] as const)("uses the expected active effect order for $name", async scenario => {
+    const fixture = makePublisher({
+      initialPublication: scenario.initialPublication,
+      providerOptions: { writeEffect: "reply" },
+    });
+    const order: string[] = [];
+    const active = fixture.publisher as unknown as {
+      push: () => Promise<void>;
+      createDraft: () => Promise<void>;
+      reply: () => Promise<void>;
+    };
+    vi.spyOn(active, "push").mockImplementation(async () => {
+      order.push("push");
+      if (!fixture.state.publication.candidateSha) throw new Error("Missing candidate.");
+      fixture.state.publication.pushedSha = fixture.state.publication.candidateSha;
+    });
+    vi.spyOn(active, "createDraft").mockImplementation(async () => {
+      order.push("draft");
+      fixture.state.publication.reviewIid = 13;
+      fixture.state.publication.reviewHeadSha = fixture.state.publication.pushedSha;
+    });
+    vi.spyOn(active, "reply").mockImplementation(async () => {
+      order.push("reply");
+      fixture.state.publication.replyNoteId = 88;
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("succeeded");
+
+    expect(order).toEqual(scenario.effects);
+  });
+
+  it.each([
+    {
+      name: "candidate without a confirmed push",
+      initialPublication: publication({
+        expectedSha: null, candidateSha, pushedSha: null, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      initialJob: job(),
+      state: "failed",
+      reason: "PUBLICATION_NOT_DISPATCHED",
+    },
+    {
+      name: "adopted head with a newer candidate",
+      initialPublication: publication({
+        expectedSha: sha, candidateSha, pushedSha: sha, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      initialJob: job(),
+      state: "needs_attention",
+      reason: "PUBLICATION_INCOMPLETE",
+    },
+    {
+      name: "confirmed push without a draft",
+      initialPublication: publication({
+        candidateSha: null, pushedSha: sha, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      initialJob: job(),
+      state: "needs_attention",
+      reason: "PUBLICATION_INCOMPLETE",
+    },
+    {
+      name: "linked push with an outstanding reply",
+      initialPublication: publication({
+        candidateSha: sha, pushedSha: sha, reviewIid: 13, replyMarker: "reply:settled-order",
+        replyNoteId: null,
+      }),
+      initialJob: job(),
+      state: "needs_attention",
+      reason: "PUBLICATION_INCOMPLETE",
+    },
+    {
+      name: "confirmed reply only",
+      initialPublication: publication({
+        candidateSha: null, pushedSha: null, reviewIid: null, replyMarker: "reply:already-done",
+        replyNoteId: 88,
+      }),
+      initialJob: job(),
+      state: "succeeded",
+      reason: "PUBLICATION_COMPLETE",
+    },
+    {
+      name: "cancellation after a confirmed push",
+      initialPublication: publication({
+        candidateSha: sha, pushedSha: sha, reviewIid: null,
+        reviewUrl: null, reviewHeadSha: null, replyMarker: null, replyNoteId: null,
+      }),
+      initialJob: job({
+        state: "cancel_requested", reasonCode: "MANUAL_CANCEL",
+        runnerStoppedAt: new Date("2026-12-01T10:01:00Z"),
+      }),
+      state: "cancelled",
+      reason: "MANUAL_CANCEL",
+    },
+  ] as const)("settles without writing for $name", async scenario => {
+    const fixture = makePublisher({
+      initialJob: scenario.initialJob,
+      initialPublication: scenario.initialPublication,
+      providerOptions: { writeEffect: "reply" },
+    });
+
+    await fixture.publisher.reconcileSettled(fixture.tx, fixture.state.job);
+
+    expect(fixture.state.job).toMatchObject({ state: scenario.state, reasonCode: scenario.reason });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+    expect(fixture.provider.findOrReplyToThread.mock.calls.filter(([, , operation]) =>
+      (operation as { kind: string }).kind === "reply")).toHaveLength(0);
+    if (scenario.name === "cancellation after a confirmed push") {
+      expect(fixture.state.publication).toMatchObject({ pushedSha: sha, reviewIid: null, outcome: "confirmed" });
+    }
+  });
+
+  it.each([
     { name: "success", outcome: "confirmed", observedSha: candidateSha, losesResponse: false },
     { name: "lost response with the push observed remotely", outcome: "confirmed", observedSha: candidateSha, losesResponse: true },
     { name: "uncertain response with no observed push", outcome: "ambiguous", observedSha: null, losesResponse: true },

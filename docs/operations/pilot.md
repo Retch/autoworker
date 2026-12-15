@@ -301,6 +301,11 @@ normal approval delay and live checks succeed, the pending owner matches the
 new job, and GitLab still reports the exact confirmed branch head and recorded
 default target.
 
+The original publication is incomplete until its required draft is confirmed.
+Settled reconciliation may observe and persist the push, but never creates the
+draft or any other missing effect; it reports `PUBLICATION_INCOMPLETE`. A
+candidate with no confirmed push is reported as `PUBLICATION_NOT_DISPATCHED`.
+
 - `PENDING_BRANCH_MISSING` means the recorded bot branch is absent. Do not
   recreate it from a name or old checkout.
 - `REMOTE_BRANCH_CHANGED` means the remote head no longer equals the confirmed

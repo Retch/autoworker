@@ -219,6 +219,15 @@ survive the sweep. After container replacement has terminated old processes,
 the new worker's startup sweep can safely remove files left by the old
 instance.
 
+Active publication resumes choose exactly one next effect in order: candidate
+push, missing draft for a confirmed push, then an outstanding marked reply.
+Settled reconciliation uses the same ordering only to determine completion; it
+never invokes a write callback. A candidate with no confirmed push is
+`PUBLICATION_NOT_DISPATCHED`; any confirmed push, draft, or reply with a
+required later effect remains `PUBLICATION_INCOMPLETE` and needs attention.
+Cancellation after a confirmed push and a known runner stop settles as
+cancelled without creating the draft.
+
 ## Source-branch review discovery
 
 Before a new push or draft creation, the worker scans every page of open merge

@@ -31,6 +31,15 @@ function publicationConflict(job: JobRecord): string | undefined {
   if (job.completedSteps.includes("work_link_conflict")) return "WORK_LINK_CONFLICT";
 }
 
+/** Select the next executable effect only after any armed request is observed. */
+function nextEffect(publication: PublicationRecord): Effect | undefined {
+  if (publication.dispatching) throw new Error("Cannot select an effect while a publication is armed.");
+  if (publication.candidateSha && publication.candidateSha !== publication.pushedSha) return "push";
+  if (publication.pushedSha && !publication.reviewIid) return "draft";
+  if (publication.replyMarker && !publication.replyNoteId) return "reply";
+  return undefined;
+}
+
 interface PublicationDependencies {
   store: RuntimeStore;
   config: ConfigRepository;
@@ -318,24 +327,19 @@ export class Publisher {
         continue;
       }
       if (job.state === "cancel_requested") return this.finish(attempt, "cancelled", "RUN_CANCELLED", "confirmed");
-      const needPush = publication.candidateSha && publication.candidateSha !== publication.pushedSha;
-      const needDraft = publication.pushedSha && !publication.reviewIid;
-      const needReply = publication.replyMarker && !publication.replyNoteId;
-      if (!needPush && !needDraft && !needReply) {
+      const effect = nextEffect(publication);
+      if (!effect) {
         return this.finish(attempt, "succeeded", "PUBLICATION_COMPLETE", "confirmed");
       }
       if (attempt.signal.aborted) return "retry";
-      let selectedEffect: Effect | undefined;
+      const selectedEffect = effect;
       try {
         const binding = await this.binding(job);
-        if (needPush) {
-          selectedEffect = "push";
+        if (effect === "push") {
           await this.push(attempt, job, binding, publication);
-        } else if (needDraft) {
-          selectedEffect = "draft";
+        } else if (effect === "draft") {
           await this.createDraft(attempt, job, binding, publication);
         } else {
-          selectedEffect = "reply";
           await this.reply(attempt, job, binding, publication);
         }
       } catch (error) {
@@ -421,9 +425,7 @@ export class Publisher {
     }
     const confirmed = await readPublication(tx, job.id);
     if (!confirmed) throw new Error("The publication was lost during reconciliation.");
-    const complete = (!confirmed.candidateSha || confirmed.candidateSha === confirmed.pushedSha) &&
-       (!confirmed.pushedSha || confirmed.reviewIid) &&
-       (!confirmed.replyMarker || confirmed.replyNoteId);
+    const complete = nextEffect(confirmed) === undefined;
     if (job.state === "cancel_requested" || complete) {
       await finishJob(tx, job, "succeeded", "PUBLICATION_COMPLETE", "confirmed");
     } else {

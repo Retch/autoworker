@@ -281,6 +281,11 @@ that can still be retried. It checks GitLab for effects left by expired or
 settled jobs without dispatching more writes. The dispatcher can sweep pending
 webhook events independently.
 
+A confirmed push without its required draft merge request is incomplete, not
+successful: active work may proceed to the draft only while still authorized;
+settled recovery reports `PUBLICATION_INCOMPLETE` and never writes. A settled
+candidate with no confirmed push reports `PUBLICATION_NOT_DISPATCHED`.
+
 A `needs_attention` job with an unresolved dispatch retains its publication
 record and blocks other runs for the same repository. See
 [worker boundaries](docs/operations/worker-boundaries.md) for what to inspect
