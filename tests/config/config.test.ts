@@ -3,10 +3,21 @@ import { describe, expect, it } from "vitest";
 import { resolveConfig, validateConfig } from "../../src/config/resolve.js";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
 import { GitLabTokenTrust } from "../../src/config/credential-trust.js";
+import { DEFAULT_LIMITS } from "../../src/config/schema.js";
+import { normalizeEvent } from "../../src/providers/gitlab/webhook.js";
+import type { Payload } from "../../src/providers/contracts.js";
 import { routeEvent } from "../../src/workflows/route.js";
 import { normalizedEvent } from "../support/fixtures.js";
 
 const exampleRoot = new URL("../../examples/config/", import.meta.url);
+const sanitizedIssueEvent = new URL("../../examples/events/gitlab-issue-opened.json", import.meta.url);
+const issueOnlyFiles = [
+  "autoworker.yaml",
+  "sources/pilot.yaml",
+  "profiles/pilot.yaml",
+  "workflows/implement.yaml",
+  "bindings/pilot-implement.yaml",
+] as const;
 const exampleFiles = [
   "autoworker.yaml",
   "sources/pilot.yaml",
@@ -56,6 +67,23 @@ async function loadExample(): Promise<ConfigSnapshot> {
   return { revision: "b".repeat(40), files, diagnostics: [] };
 }
 
+async function loadIssueOnlyExample(): Promise<ConfigSnapshot> {
+  const files = new Map<string, string>();
+  for (const file of issueOnlyFiles) files.set(file, await readFile(new URL(file, exampleRoot), "utf8"));
+  files.set("profiles/pilot.yaml", [
+    "id: pilot",
+    "model: openai/gpt-5.2",
+    "instructions: Make the smallest change that solves the issue. Leave merging to the reviewers.",
+    "permittedActions: [implement]",
+    "",
+  ].join("\n"));
+  return { revision: "d".repeat(40), files, diagnostics: [] };
+}
+
+async function issuePayload(): Promise<Payload> {
+  return JSON.parse(await readFile(sanitizedIssueEvent, "utf8")) as Payload;
+}
+
 function diagnosticFor(value: ConfigSnapshot, code: string) {
   const diagnostic = validateConfig(value).find(item => item.code === code);
   if (!diagnostic) throw new Error(`expected diagnostic ${code}`);
@@ -76,6 +104,47 @@ describe("V1 configuration regression coverage", () => {
       approvalWaitSeconds: 30,
       workflow: { action: { type: "implement" } },
     });
+  });
+
+  it("routes an issue-only five-file config with no skills or feedback files", async () => {
+    const snapshot = await loadIssueOnlyExample();
+    expect([...snapshot.files.keys()].sort()).toEqual([...issueOnlyFiles].sort());
+
+    const config = resolveConfig(snapshot);
+    const profile = config.profiles.get("pilot");
+    const source = config.sources.get("pilot");
+    expect(profile).toEqual({
+      id: "pilot",
+      model: "openai/gpt-5.2",
+      instructions: "Make the smallest change that solves the issue. Leave merging to the reviewers.",
+      permittedActions: ["implement"],
+    });
+    expect(config.workflows.has("feedback")).toBe(false);
+    expect(config.catalog).toEqual({ skills: {} });
+    expect(config.lock).toEqual({ skills: {} });
+    expect(config.limits).toEqual(DEFAULT_LIMITS);
+    expect(source).toBeDefined();
+
+    const normalized = normalizeEvent(source!, await issuePayload());
+    expect(normalized.kind).toBe("event");
+    if (normalized.kind !== "event") throw new Error("expected sanitized issue event");
+
+    const decision = routeEvent(config, normalized.event);
+    expect(decision).toMatchObject({
+      kind: "matched",
+      grantsApproval: true,
+      action: { type: "implement" },
+      binding: {
+        binding: { id: "pilot-implement", slots: { issues: "pilot", target: "pilot" } },
+        workflow: { slots: { workItems: "issues", repository: "target" } },
+        workItems: { id: "pilot", projectId: 123 },
+        repository: { id: "pilot", projectId: 123 },
+        approvalWaitSeconds: 30,
+      },
+    });
+    if (decision.kind !== "matched") throw new Error("expected issue-only binding to match");
+    expect(decision.binding.profile.skills).toBeUndefined();
+    expect(decision.binding.workItems).toBe(decision.binding.repository);
   });
 
   it.each([
@@ -120,6 +189,57 @@ describe("V1 configuration regression coverage", () => {
       .toMatchObject({ file: "workflows/implement.yaml", fieldPath: "/events" });
   });
 
+  it("requires the target slot even when the issue source is already mapped", () => {
+    const value = snapshot({
+      "bindings/pilot.yaml": "id: pilot\nworkflow: implement\nslots:\n  issues: pilot\n",
+    });
+    expect(diagnosticFor(value, "SLOT_REQUIRED"))
+      .toMatchObject({ file: "bindings/pilot.yaml", fieldPath: "/slots/target" });
+  });
+
+  it("distinguishes an omitted skill from a referenced skill missing from the catalog", async () => {
+    const lean = await loadIssueOnlyExample();
+    expect(validateConfig(lean)).toEqual([]);
+    expect(resolveConfig(lean).catalog).toEqual({ skills: {} });
+
+    const missingLocal = snapshot({
+      "profiles/pilot.yaml": [
+        "id: pilot",
+        "model: openai/gpt-5.2",
+        "instructions: Make the smallest change that solves the issue. Leave merging to the reviewers.",
+        "permittedActions: [implement]",
+        "skills:",
+        "  required: [local-guidance]",
+      ].join("\n"),
+    });
+    expect(diagnosticFor(missingLocal, "SKILL_NOT_FOUND"))
+      .toMatchObject({ file: "profiles/pilot.yaml", fieldPath: "/skills/required/0" });
+  });
+
+  it("requires a committed lock for a referenced remote skill", () => {
+    const value = snapshot({
+      "profiles/pilot.yaml": [
+        "id: pilot",
+        "model: openai/gpt-5.2",
+        "instructions: Use the task context.",
+        "permittedActions: [implement]",
+        "skills:",
+        "  required: [remote-guidance]",
+      ].join("\n"),
+      "skills/catalog.yaml": [
+        "skills:",
+        "  remote-guidance:",
+        "    source: github",
+        "    repository: example/guidance",
+        "    path: skills/guidance",
+        "    ref: main",
+      ].join("\n"),
+    });
+    expect(diagnosticFor(value, "SKILL_LOCK_MISSING"))
+      .toMatchObject({ file: "profiles/pilot.yaml", fieldPath: "/skills/required/0" });
+  });
+
+
   it("keeps a disabled binding resolvable but never selects it", () => {
     const value = snapshot({
       "bindings/pilot.yaml": "id: pilot\nworkflow: implement\nenabled: false\nslots:\n  issues: pilot\n  target: pilot\n",
@@ -162,6 +282,19 @@ describe("V1 configuration regression coverage", () => {
       ].filter(Boolean).join("\n"),
     });
     expect(resolveConfig(value).bindings.get("pilot")?.approvalWaitSeconds).toBe(expected);
+  });
+
+  it("keeps an explicit zero-second delay distinct from the omitted 30-second default", () => {
+    const omitted = resolveConfig(snapshot()).bindings.get("pilot")?.approvalWaitSeconds;
+    const zero = resolveConfig(snapshot({
+      "workflows/implement.yaml": [
+        "id: implement", "events: [work_item.created, work_item.updated]", "priority: 100",
+        "profile: pilot", "slots:", "  workItems: issues", "  repository: target", "approval:",
+        "  label: agent:ready", "  waitSeconds: 0", "action:", "  type: implement",
+      ].join("\n"),
+    })).bindings.get("pilot")?.approvalWaitSeconds;
+    expect(omitted).toBe(30);
+    expect(zero).toBe(0);
   });
 
   it("rejects a negative approval delay at the workflow field", () => {
@@ -249,5 +382,25 @@ describe("V1 configuration regression coverage", () => {
     });
     expect(routeEvent(resolveConfig(value), pilotEvent()))
       .toMatchObject({ kind: "matched", binding: { binding: { id: "alpha" } } });
+  });
+
+  it("ignores an unallowlisted actor and an event from a foreign project", async () => {
+    const config = resolveConfig(await loadIssueOnlyExample());
+    const source = config.sources.get("pilot")!;
+
+    const unauthorizedPayload: Payload = { ...await issuePayload(), user: { id: 790 } };
+    const unauthorized = normalizeEvent(source, unauthorizedPayload);
+    expect(unauthorized.kind).toBe("event");
+    if (unauthorized.kind !== "event") throw new Error("expected normalized issue event");
+    expect(routeEvent(config, unauthorized.event))
+      .toEqual({ kind: "ignored", reasonCode: "UNAUTHORIZED_ACTOR" });
+
+    const foreignSource = { ...source, projectId: 124 };
+    const foreignPayload: Payload = { ...await issuePayload(), project: { id: 124 } };
+    const foreign = normalizeEvent(foreignSource, foreignPayload);
+    expect(foreign.kind).toBe("event");
+    if (foreign.kind !== "event") throw new Error("expected normalized foreign project event");
+    expect(routeEvent(config, foreign.event))
+      .toEqual({ kind: "ignored", reasonCode: "UNAUTHORIZED_ACTOR" });
   });
 });

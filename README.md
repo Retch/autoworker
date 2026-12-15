@@ -88,15 +88,48 @@ These are separate examples; the second does not require the first filter.
 
 ## Author configuration
 
-Start with [the GitLab example](examples/config/), the
-[configuration schemas](schemas/v1/), and the
-[Autoworker authoring skill](.agents/skills/autoworker-config/SKILL.md). Put
-`autoworker.yaml` and the example subdirectories at the root of a separate
-configuration repository. Set the project, bot, and authorized actor IDs for
-your pilot. Choose the webhook verification format your GitLab supports and
-a model your operator has provisioned. The example uses the default 30-second
-approval delay and a local required skill. Attach a project-specific check
-as `action.check` (an argv array), or the job records `not_run`.
+Start with this small issue-only configuration in a separate configuration
+checkout. Run the copy commands from the application checkout; retain the
+subdirectories and copy only these five files:
+
+```bash
+config_checkout=/absolute/path/to/config-checkout
+mkdir -p "$config_checkout"/{sources,profiles,workflows,bindings}
+cp examples/config/autoworker.yaml "$config_checkout/autoworker.yaml"
+cp examples/config/sources/pilot.yaml "$config_checkout/sources/pilot.yaml"
+cp examples/config/workflows/implement.yaml "$config_checkout/workflows/implement.yaml"
+cp examples/config/bindings/pilot-implement.yaml "$config_checkout/bindings/pilot-implement.yaml"
+```
+
+Create `profiles/pilot.yaml` in that checkout with the issue-only profile:
+
+```yaml
+id: pilot
+model: openai/gpt-5.2
+instructions: Make the smallest change that solves the issue. Leave merging to the reviewers.
+permittedActions: [implement]
+```
+
+The runner is pinned to `@opencode/cli@2.5.1`; keep that pin. The example
+source, project, webhook mode, bot, actor, secret references, and model are
+illustrative. Replace the GitLab origin and project, webhook mode, bot and
+authorized actor IDs, secret references, and model with values provisioned for
+your pilot before review and activation. Example IDs route only the included
+sanitized event. Keep the issue/work-item source role (`issues`) and target
+repository role (`target`) mapped explicitly in the binding, even when both
+roles point to the same GitLab project.
+
+See [the full GitLab example](examples/config/), [configuration schemas](schemas/v1/),
+and [the authoring skill](.agents/skills/autoworker-config/SKILL.md). Add
+feedback handling only when the pilot needs issue or merge-request comments:
+reuse the example's full profile and add its feedback workflow and binding.
+Likewise, add skills only when a workflow needs them. A local skill needs both
+a catalog entry and its own directory containing `SKILL.md`; a remote skill
+needs a reviewed, committed `skills.lock.yaml`. Do not copy the whole example
+tree just to start an issue-only pilot.
+
+Attach a project-specific check as `action.check` (an argv array) when the
+pilot requires one. If no check is configured, the job reports `not_run`.
 
 The dispatcher and worker images use Node.js 26 and install `autoworker`.
 To develop locally with Node.js 26 and Git,
@@ -105,30 +138,34 @@ test TypeScript (`src/**/*.ts` and `tests/**/*.ts`) using `tsconfig.json`.
 `npm run build` compiles production TypeScript with `tsconfig.build.json` and
 rejects type errors; tests are excluded from production output. It copies the
 runtime schemas and database migrations only after compilation succeeds.
-Run the automated test suite with `npm test`. Launch the CLI with
-`npm run --silent autoworker -- <command>`. The authoring commands can run
-without a database or credentials:
+Run the automated test suite with `npm test`. Launch the CLI from the
+application checkout with `npm run --silent autoworker -- <command>`. The
+authoring commands can run without a database or credentials:
 
 ```text
 autoworker config validate --config examples/config --output json --non-interactive
 autoworker workflow simulate --config examples/config --binding pilot-implement --event examples/events/gitlab-issue-opened.json --output json
 ```
 
-In the config checkout, `config validate` and `workflow simulate` read the
+Pass `--config <config-checkout>` to point those CLI commands at the separate
+configuration repository. `config validate` and `workflow simulate` read its
 working tree unless given `--revision <ref>`. `config diff` compares the YAML
 in the working tree with `HEAD`; use `--revision <ref>` for a committed
 candidate and `--base-revision <ref|none>` for a different baseline. Review
-supporting files, including local skill files, in Git as well. In simulation,
-`requestedBinding` identifies the binding used to select the source for the
-sanitized payload. The production router can select a different binding.
+supporting files, including local skill files, in Git as well. Only activate a
+reviewed commit by its full SHA with an expected active revision (the previous
+full SHA, or `none` for first activation); never activate a working tree.
+In simulation, `requestedBinding` identifies the binding used to select the
+source for the sanitized payload. The production router can select a different binding.
 `winner` reports the selected workflow's filters, target, action (including
 any check command), approval delay, and required and optional skills. An
 ignored event has `winner: null` and a reason code. Simulation performs no
 network, live approval, enqueue, or runner operations.
 
-Run `skills lock` in the config checkout to resolve new and changed remote
-skills. `--update` also refreshes unchanged movable references. Review and
-commit `skills.lock.yaml`; neither command activates a revision.
+Run `skills lock` from the application checkout with
+`--config <config-checkout>` to resolve new and changed remote skills.
+`--update` also refreshes unchanged movable references. Review and commit
+`skills.lock.yaml`; neither command activates a revision.
 `workflow export --revision <sha> <workflow-id>` emits a versioned manifest
 containing the workflow, its profile, and selected skill dependencies. Restore
 each `files` entry at its `path` using its `encoding` and Git `mode`. Add
