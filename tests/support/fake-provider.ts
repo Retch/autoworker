@@ -1,4 +1,4 @@
-import { DeliveryError, ProviderWriteRejected } from "../../src/providers/contracts.js";
+import { DeliveryError, ProviderWriteRejected, ReviewBranchConflict } from "../../src/providers/contracts.js";
 import type {
   CommentRef,
   DispatchWrite,
@@ -182,13 +182,14 @@ export class FakeProvider implements WorkItemProvider, ReviewProvider, Repositor
   }
 
   async findOpenReviewByBranch(
-    _source: SourceConfig,
+    source: SourceConfig,
     sourceBranch: string,
-    targetBranch: string,
   ): Promise<Review | null> {
-    const result = [...this.reviews.values()].find(review =>
-      review.state === "opened" && review.sourceBranch === sourceBranch && review.targetBranch === targetBranch);
-    return result ? structuredClone(result) : null;
+    const matches = [...this.reviews.values()].filter(review =>
+      review.state === "opened" && review.ref.projectId === source.projectId &&
+      review.sourceProjectId === source.projectId && review.sourceBranch === sourceBranch);
+    if (new Set(matches.map(review => review.ref.iid)).size > 1) throw new ReviewBranchConflict();
+    return matches[0] ? structuredClone(matches[0]) : null;
   }
 
   async createDraftReview(

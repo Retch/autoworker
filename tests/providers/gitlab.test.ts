@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GitLabTokenTrust } from "../../src/config/credential-trust.js";
 import { GitLabAdapter } from "../../src/providers/gitlab/adapter.js";
-import type { DispatchWrite, RawDelivery } from "../../src/providers/contracts.js";
+import { ReviewBranchConflict, type DispatchWrite, type RawDelivery } from "../../src/providers/contracts.js";
 import { normalizeEvent, verifyDelivery } from "../../src/providers/gitlab/webhook.js";
 import { source, workItemRef } from "../support/fixtures.js";
 
@@ -83,6 +83,21 @@ function apiResponse(value: unknown): Response {
     status: 200,
     headers: { "content-type": "application/json", "x-next-page": "" },
   });
+}
+
+function mergeRequest(iid: number, overrides: Record<string, unknown> = {}) {
+  return {
+    target_project_id: source.projectId,
+    source_project_id: source.projectId,
+    iid,
+    author: { id: 17 },
+    state: "opened",
+    source_branch: "autoworker/project/11",
+    target_branch: "main",
+    sha: "b".repeat(40),
+    draft: false,
+    ...overrides,
+  };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -268,6 +283,60 @@ describe("GitLab adapter controlled HTTP contract", () => {
 
     await expect(adapter.loadWorkItem(source, workItemRef())).rejects.toThrow("invalid or mismatched issue");
     expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("finds branch reviews across every page without filtering by target or author", async () => {
+    const requests: URL[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      requests.push(url);
+      const page = url.searchParams.get("page");
+      return new Response(JSON.stringify(page === "1"
+        ? [mergeRequest(13, { source_project_id: 44 })]
+        : [mergeRequest(13, { target_branch: "release" })]), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-next-page": page === "1" ? "2" : page === "2" ? "3" : "",
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const adapter = new GitLabAdapter({
+      trust: new GitLabTokenTrust({ TEST_BOT_TOKEN: source.baseUrl }),
+      readSecret: () => "sanitized-test-token",
+    });
+
+    await expect(adapter.findOpenReviewByBranch(source, "autoworker/project/11"))
+      .resolves.toMatchObject({ ref: { iid: 13 }, targetBranch: "release", author: { userId: 17 } });
+    expect(requests).toHaveLength(3);
+    for (const url of requests) {
+      expect(url.searchParams.get("source_branch")).toBe("autoworker/project/11");
+      expect(url.searchParams.get("source_project_id")).toBe(String(source.projectId));
+      expect(url.searchParams.has("target_branch")).toBe(false);
+    }
+  });
+
+  it("reports distinct local open reviews on the same branch across pages", async () => {
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+      const page = url.searchParams.get("page");
+      return new Response(JSON.stringify(page === "1" ? [mergeRequest(13)] : [mergeRequest(14)]), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-next-page": page === "1" ? "2" : "",
+        },
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const adapter = new GitLabAdapter({
+      trust: new GitLabTokenTrust({ TEST_BOT_TOKEN: source.baseUrl }),
+      readSecret: () => "sanitized-test-token",
+    });
+
+    await expect(adapter.findOpenReviewByBranch(source, "autoworker/project/11"))
+      .rejects.toBeInstanceOf(ReviewBranchConflict);
   });
 
   it("creates a draft only from the bot-owned response and dispatches the requested branch pair", async () => {

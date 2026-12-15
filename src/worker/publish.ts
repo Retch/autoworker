@@ -5,7 +5,9 @@ import {
   PendingBotBranchConflict, type Effect, type ObservedEffect, type PublicationRecord, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
-import { ProviderWriteRejected, type DispatchWrite, type Review } from "../providers/contracts.js";
+import {
+  ProviderWriteRejected, ReviewBranchConflict, type DispatchWrite, type Review,
+} from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { workerGit, type Worktrees } from "../runner/worktree.js";
 import { isBotReview } from "../workflows/review.js";
@@ -58,6 +60,19 @@ export class Publisher {
     }
     if (expectedSha && review.headSha !== expectedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
     return review;
+  }
+
+  private async assertNoOpenReview(binding: ResolvedBinding, branch: string): Promise<void> {
+    const source = binding.repository;
+    try {
+      if (await this.deps.providers.get(source.provider).findOpenReviewByBranch(source, branch)) {
+        throw new JobBlocked("REVIEW_ALREADY_EXISTS");
+      }
+    } catch (error) {
+      if (error instanceof JobBlocked) throw error;
+      if (error instanceof ReviewBranchConflict) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
+      throw error;
+    }
   }
 
   private dispatch(attempt: AttemptRef, effect: Effect, preflight: () => Promise<void>): DispatchWrite {
@@ -125,7 +140,7 @@ export class Publisher {
         }
       }
     } else if (dispatching === "draft" && branch && target && pushedSha) {
-      const review = await provider.findOpenReviewByBranch(source, branch, target);
+      const review = await provider.findOpenReviewByBranch(source, branch);
       if (review && isBotReview(binding, review, branch) && review.targetBranch === target) {
         return this.draftEffect(branch, review, pushedSha);
       }
@@ -157,7 +172,7 @@ export class Publisher {
       }
       if (job.noteId) await loadAuthorizedComment(job, binding, this.deps.providers);
       if (reviewIid) await this.checkedReview(binding, reviewIid, branch, target, expectedSha ?? undefined);
-      else if (await provider.findOpenReviewByBranch(source, branch, target)) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
+      else await this.assertNoOpenReview(binding, branch);
       if (await remoteHead(cache, credential, branch) !== expectedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
     };
     const rejectionPath = this.deps.worktrees.pushRejectionPath(repository, job.id);
@@ -180,7 +195,7 @@ export class Publisher {
       if ((await provider.repositoryAccess(source)).defaultBranch !== target) {
         throw new JobBlocked("PENDING_BRANCH_TARGET_CHANGED");
       }
-      if (await provider.findOpenReviewByBranch(source, branch, target)) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
+      await this.assertNoOpenReview(binding, branch);
       if (await remoteHead(cache, credential, branch) !== pushedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
     }));
     if (!isBotReview(binding, review, branch) || review.targetBranch !== target || review.state !== "opened" ||

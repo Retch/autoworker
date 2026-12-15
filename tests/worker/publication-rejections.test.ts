@@ -6,7 +6,7 @@ import {
   type PublicationRecord,
 } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
-import { ProviderWriteRejected } from "../../src/providers/contracts.js";
+import { ProviderWriteRejected, ReviewBranchConflict } from "../../src/providers/contracts.js";
 import type { Review, ThreadNote } from "../../src/providers/contracts.js";
 import { GitLabHttpError } from "../../src/providers/gitlab/client.js";
 import { Publisher } from "../../src/worker/publish.js";
@@ -633,7 +633,7 @@ describe("publication rejection settlement", () => {
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("succeeded");
 
-    expect(fixture.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch, "main");
+    expect(fixture.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch);
     expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
     expect(fixture.state.publication).toMatchObject({
       pushedSha: sha,
@@ -644,6 +644,58 @@ describe("publication rejection settlement", () => {
       outcome: "confirmed",
     });
   });
+
+  it.each(["review targeting release", "ambiguous reviews"] as const)(
+    "blocks a new push when branch discovery finds %s during publication preflight",
+    async scenario => {
+      const beginPush = vi.fn(async () => undefined);
+      vi.mocked(pushCandidate).mockImplementationOnce(async (
+        _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+      ) => dispatch(beginPush));
+      const fixture = makePublisher({
+        initialJob: job({
+          action: "implement",
+          approvalId: "00000000-0000-4000-8000-000000000003",
+          reviewIid: null,
+          commentSubject: null,
+          noteId: null,
+          commentActorId: null,
+          commentBodySha: null,
+        }),
+        initialPublication: publication({
+          target: "main",
+          expectedSha: sha,
+          candidateSha,
+          pushedSha: null,
+          reviewIid: null,
+          reviewUrl: null,
+          reviewHeadSha: null,
+          replyMarker: null,
+          replyNoteId: null,
+        }),
+        providerOptions: { writeEffect: "draft" },
+      });
+      fixture.provider.findOpenReviewByBranch.mockResolvedValueOnce(null);
+      if (scenario === "review targeting release") {
+        fixture.provider.findOpenReviewByBranch.mockResolvedValueOnce({ ...review, targetBranch: "release" });
+      } else {
+        fixture.provider.findOpenReviewByBranch.mockRejectedValueOnce(new ReviewBranchConflict());
+      }
+
+      // Simulate the earlier branch verification that found no review. The
+      // publication fence must independently rediscover before dispatch.
+      const branchLookup = fixture.provider.findOpenReviewByBranch as unknown as
+        (configuredSource: SourceConfig, sourceBranch: string) => Promise<Review | null>;
+      await expect(branchLookup(source, branch)).resolves.toBeNull();
+      await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+        .resolves.toBe("needs_attention");
+
+      expect(fixture.state.job.reasonCode).toBe("REVIEW_ALREADY_EXISTS");
+      expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+      expect(beginPush).not.toHaveBeenCalled();
+      expect(fixture.state.publication.dispatching).toBeNull();
+    },
+  );
 
   it("stops a follow-up push when the linked MR closed after checkout", async () => {
     const beginPush = vi.fn(async () => undefined);

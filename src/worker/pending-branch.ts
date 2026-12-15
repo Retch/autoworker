@@ -1,7 +1,7 @@
 import { botBranch, type PendingBotBranch } from "../db/publication.js";
 import type { JobRecord } from "../db/store.js";
 import type { ResolvedBinding } from "../config/resolve.js";
-import type { Review } from "../providers/contracts.js";
+import { ReviewBranchConflict, type Review } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { isBotReview } from "../workflows/review.js";
 import { JobBlocked } from "./context.js";
@@ -47,9 +47,13 @@ export async function verifyPendingBotBranch(input: {
   if (remote === null) throw new JobBlocked("PENDING_BRANCH_MISSING");
   if (remote !== pending.confirmedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
 
-  const review = await provider.findOpenReviewByBranch(
-    binding.repository, pending.branch, pending.targetBranch,
-  );
+  let review: Review | null;
+  try {
+    review = await provider.findOpenReviewByBranch(binding.repository, pending.branch);
+  } catch (error) {
+    if (error instanceof ReviewBranchConflict) throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+    throw error;
+  }
   if (review && (!isBotReview(binding, review, pending.branch) || review.state !== "opened" ||
       review.targetBranch !== pending.targetBranch || review.headSha !== pending.confirmedSha)) {
     throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");

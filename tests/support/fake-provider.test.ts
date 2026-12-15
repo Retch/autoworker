@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ProviderWriteRejected } from "../../src/providers/contracts.js";
+import { ProviderWriteRejected, ReviewBranchConflict } from "../../src/providers/contracts.js";
 import { FakeProvider } from "./fake-provider.js";
 import { botReview, discussion, issue, publicComment, source, workItemRef } from "./fixtures.js";
 
@@ -59,8 +59,8 @@ describe("test fake provider", () => {
 
     provider.queueWriteOutcome("draft", { kind: "lost_response", error: new Error("connection lost") });
     await expect(provider.createDraftReview(source, draft, dispatch)).rejects.toThrow("connection lost");
-    await expect(provider.findOpenReviewByBranch(source, draft.sourceBranch, draft.targetBranch))
-      .resolves.toMatchObject({ state: "opened", sourceBranch: draft.sourceBranch });
+    await expect(provider.findOpenReviewByBranch(source, draft.sourceBranch))
+      .rejects.toBeInstanceOf(ReviewBranchConflict);
     expect(provider.draftWrites).toHaveLength(4);
   });
 

@@ -17,6 +17,7 @@ import type {
   WorkItemProvider,
   WorkItemRef,
 } from "../contracts.js";
+import { ReviewBranchConflict } from "../contracts.js";
 import { GitLabClient, type GitLabBotAccess, type GitLabConnection } from "./client.js";
 import { isInternalNote } from "./note-visibility.js";
 import { normalizeEvent, positiveId, record, verifyDelivery } from "./webhook.js";
@@ -134,27 +135,31 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     return review;
   }
 
-  async findOpenReviewByBranch(source: SourceConfig, sourceBranch: string, targetBranch: string): Promise<Review | null> {
+  async findOpenReviewByBranch(source: SourceConfig, sourceBranch: string): Promise<Review | null> {
     const api = await this.client.connect(source);
-    let match: Review | null = null;
+    const matches = new Map<number, Review>();
     for await (const page of api.pages(`${api.projectPath}/merge_requests`, {
       scope: "all",
       state: "opened",
       source_branch: sourceBranch,
-      target_branch: targetBranch,
       source_project_id: String(source.projectId),
     })) {
       for (const value of page) {
-        const review = reviewFrom(source, value);
+        const row = object(value);
+        // The project endpoint can include fork-originating or otherwise
+        // unrelated merge requests. Discovery is intentionally source-branch
+        // scoped, not target-branch or author scoped.
+        if (row.target_project_id !== source.projectId) continue;
+        const review = reviewFrom(source, row);
         if (
           review.state !== "opened" || review.sourceProjectId !== source.projectId ||
-          review.sourceBranch !== sourceBranch || review.targetBranch !== targetBranch
+          review.sourceBranch !== sourceBranch
         ) continue;
-        if (match) throw new Error("Multiple open GitLab merge requests match the branch and target.");
-        match = review;
+        matches.set(review.ref.iid, review);
       }
     }
-    return match;
+    if (matches.size > 1) throw new ReviewBranchConflict();
+    return matches.values().next().value ?? null;
   }
 
   async createDraftReview(source: SourceConfig, draft: DraftReview, dispatch: DispatchWrite): Promise<Review> {

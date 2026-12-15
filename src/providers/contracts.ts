@@ -32,6 +32,16 @@ export class ProviderWriteRejected extends Error {
   }
 }
 
+/** More than one open review owns the same bot source branch in its project. */
+export class ReviewBranchConflict extends Error {
+  readonly code = "REVIEW_BRANCH_CONFLICT";
+
+  constructor() {
+    super("Multiple open reviews match the source branch.");
+    this.name = "ReviewBranchConflict";
+  }
+}
+
 export interface ActorRef {
   sourceId: string;
   userId: number;
@@ -162,7 +172,7 @@ export interface WorkItemProvider {
 
 export interface ReviewProvider {
   loadReview(source: SourceConfig, ref: ReviewRef): Promise<Review>;
-  findOpenReviewByBranch(source: SourceConfig, sourceBranch: string, targetBranch: string): Promise<Review | null>;
+  findOpenReviewByBranch(source: SourceConfig, sourceBranch: string): Promise<Review | null>;
   createDraftReview(source: SourceConfig, draft: DraftReview, dispatch: DispatchWrite): Promise<Review>;
   findOrReplyToThread(source: SourceConfig, ref: CommentRef, operation: ThreadOperation): Promise<ThreadResult>;
 }

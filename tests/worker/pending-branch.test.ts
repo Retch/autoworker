@@ -6,7 +6,7 @@ import {
 import { repositoryKey as canonicalRepositoryKey, resolveConfig, type ResolvedBinding } from "../../src/config/resolve.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import type { SourceConfig } from "../../src/config/schema.js";
-import type { Review } from "../../src/providers/contracts.js";
+import { ReviewBranchConflict, type Review } from "../../src/providers/contracts.js";
 import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
 import { commitChanges, pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
@@ -284,7 +284,7 @@ describe("durable pending bot-branch ownership", () => {
 
     expect(remoteHead).toHaveBeenCalledTimes(2);
     expect(worktrees.fetchBase).toHaveBeenCalledWith({ source }, { branch });
-    expect(provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch, "main");
+    expect(provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch);
   });
 
   it.each([
@@ -368,15 +368,15 @@ describe("durable pending bot-branch ownership", () => {
     })).rejects.toMatchObject({ code: "REMOTE_BRANCH_CHANGED" });
   });
 
-  it("does not adopt a bot review with a different head or an untrusted author", async () => {
-    const wrongReview: Review = {
+  it("does not confirm a pending review with a wrong head, target, or author", async () => {
+    const confirmedReview: Review = {
       ref: { sourceId: source.id, projectId: source.projectId, kind: "review", iid: 11 },
       state: "opened",
-      author: { sourceId: source.id, userId: 18 },
+      author: { sourceId: source.id, userId: source.policy.botUserId },
       sourceProjectId: source.projectId,
       sourceBranch: branch,
       targetBranch: "main",
-      headSha: shaB,
+      headSha: shaA,
       draft: false,
     };
     const provider = {
@@ -384,10 +384,23 @@ describe("durable pending bot-branch ownership", () => {
         defaultBranch: "main",
         credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
       })),
-      findOpenReviewByBranch: vi.fn(async () => wrongReview),
+      findOpenReviewByBranch: vi.fn(),
     };
     vi.mocked(remoteHead).mockResolvedValue(shaA);
 
+    for (const wrongReview of [
+      { ...confirmedReview, headSha: shaB },
+      { ...confirmedReview, targetBranch: "release" },
+      { ...confirmedReview, author: { sourceId: source.id, userId: 18 } },
+    ]) {
+      provider.findOpenReviewByBranch.mockResolvedValueOnce(wrongReview);
+      await expect(verifyPendingBotBranch({
+        job: job(), binding, pending: pending(), providers: { get: () => provider } as never,
+        worktrees: { repositoryDirectory: vi.fn(async () => "/cache") } as never,
+      })).rejects.toMatchObject({ code: "PENDING_BRANCH_OWNERSHIP_CONFLICT" });
+    }
+
+    provider.findOpenReviewByBranch.mockRejectedValueOnce(new ReviewBranchConflict());
     await expect(verifyPendingBotBranch({
       job: job(), binding, pending: pending(), providers: { get: () => provider } as never,
       worktrees: { repositoryDirectory: vi.fn(async () => "/cache") } as never,
@@ -401,6 +414,23 @@ describe("durable pending bot-branch ownership", () => {
     await expect(verifyPendingBotBranch({
       job: job(), binding, pending: pending(), providers: { get: () => provider } as never,
       worktrees: {} as never,
+    })).rejects.toBe(outage);
+  });
+
+  it("does not treat branch-discovery unavailability as an absent pending review", async () => {
+    const outage = new Error("branch listing unavailable");
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        defaultBranch: "main",
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+      findOpenReviewByBranch: vi.fn(async () => { throw outage; }),
+    };
+    vi.mocked(remoteHead).mockResolvedValue(shaA);
+
+    await expect(verifyPendingBotBranch({
+      job: job(), binding, pending: pending(), providers: { get: () => provider } as never,
+      worktrees: { repositoryDirectory: vi.fn(async () => "/cache") } as never,
     })).rejects.toBe(outage);
   });
 
@@ -785,7 +815,7 @@ describe("durable pending bot-branch ownership", () => {
     expect(pushCandidate).not.toHaveBeenCalled();
     expect(provider.createDraftReview).toHaveBeenCalledTimes(1);
     expect(provider.repositoryAccess).toHaveBeenCalledTimes(2);
-    expect(provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch, "main");
+    expect(provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch);
     expect(remoteHead).toHaveBeenCalledWith("/private/repository-cache", {
       remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret",
     }, branch);

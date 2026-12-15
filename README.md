@@ -24,6 +24,10 @@ If a bot push is confirmed but draft merge request creation has not completed,
 Autoworker retains the confirmed branch identity. A newly approved implementation
 may continue from that branch after verifying its ownership and exact remote
 head. Autoworker never automatically overwrites an unexpected branch state.
+Before a new push or draft, the worker checks every open review on the exact bot
+source branch in the configured project, regardless of target branch or author.
+Any match—or multiple distinct matches—blocks publication rather than being
+treated as an unused branch.
 
 **Label routing.** A label membership filter describes required current state.
 It does not make unrelated label changes implementation triggers. For example,

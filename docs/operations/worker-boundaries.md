@@ -144,6 +144,23 @@ pinned package are pending runtime verification.
   and worker check the current note author and body; edited notes do not grant
   consent. Replies use the original discussion when available.
 
+## Source-branch review discovery
+
+Before a new push or draft creation, the worker scans every page of open merge
+requests for the exact source branch in the configured target project. The
+lookup deliberately does not filter by target branch or author: any matching
+review means the bot branch is already in use and blocks a new write with
+`REVIEW_ALREADY_EXISTS`. If multiple distinct local reviews match, discovery
+returns `REVIEW_BRANCH_CONFLICT`, which is treated as the same write-blocking
+condition. Fork-originating and unrelated-project reviews are ignored.
+
+An unlinked pending branch can adopt a review only when branch discovery is
+unique and the review author, target branch, project, branch, open state, and
+head all match its durable owner. A wrong target or author, an ambiguous
+result, or a head mismatch is not confirmation; the pending owner remains
+stored and the job needs attention. Provider errors remain errors and are
+never interpreted as an empty result.
+
 ## Confirmed bot branches awaiting a draft MR
 
 - Migration 005 adds `autoworker.pending_bot_branches`, independent of job and
