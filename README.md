@@ -12,14 +12,20 @@ flowchart LR
     S <-->|Linked and pending evidence| DB["Runtime database"]
     S -->|Branch and context| P["Run preparation"]
     P -->|One durable intent| DB
-    DB -->|Saved or new intent| R["Resume publication"]
+    DB -->|Saved or new intent| R["Publication recovery"]
     R <-->|Publication evidence| DB
-    R -->|Push, draft MR, or reply| GL
+    R -->|Read-only armed-effect observation| GL
+    R -->|Unarmed next effect| G["Final write guard"]
+    G <-->|Attempt, cancellation, binding, approval| DB
+    G -->|Push, draft MR, or reply| GL
     W -->|Terminal settlement| DB
     P -->|ACP| A["OpenCode"]
 ```
 
 OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review. A saved publication resumes before preparation; otherwise one owned attempt either settles without publication or records one durable intent before any external write.
+Publication effects are ordered push, draft, then reply. The final guard
+revalidates cancellation, binding, approval, and queue ownership before each
+new write; settled recovery only observes an armed effect and records evidence.
 
 A fresh implementation with no changes finishes without a publication intent or empty draft. A verified pending branch with no new changes still checks its confirmed head and may be adopted for draft creation only after that check passes or is explicitly `not_run`.
 
@@ -285,6 +291,10 @@ A confirmed push without its required draft merge request is incomplete, not
 successful: active work may proceed to the draft only while still authorized;
 settled recovery reports `PUBLICATION_INCOMPLETE` and never writes. A settled
 candidate with no confirmed push reports `PUBLICATION_NOT_DISPATCHED`.
+`PUBLICATION_READ_UNAVAILABLE` means the provider could not be read;
+`PUSH_NOT_CONFIRMED` and `PUBLICATION_RESULT_UNKNOWN` mean a successful
+observation did not prove the armed effect. These distinct outcomes retain
+their evidence and are never replayed automatically.
 
 A `needs_attention` job with an unresolved dispatch retains its publication
 record and blocks other runs for the same repository. See

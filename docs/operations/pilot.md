@@ -291,6 +291,16 @@ responses remain ambiguous and keep the repository fenced. Never clear an
 unresolved marker without checking the authoritative GitLab branch, MR, or
 reply state and using an authorized administrative repair.
 
+| Durable evidence or reason | Next action | Operator reason |
+| --- | --- | --- |
+| `PUBLICATION_NOT_DISPATCHED`; candidate exists but no push is confirmed | Verify the expected branch state and job evidence before authorizing any new attempt. | A settled job cannot start its queued push. |
+| `PUBLICATION_INCOMPLETE`; a push, draft, or reply is confirmed but a required later effect is absent | Inspect the recorded SHA, MR IID/head, and reply marker. Continue only through a newly authorized active attempt or an approved repair. | Settled reconciliation records evidence but never performs the missing write; a confirmed push without its draft is not complete. |
+| `PUSH_NOT_CONFIRMED`; the armed push has no provable candidate at the remote | Inspect the exact bot branch and expected/candidate SHAs. Keep the repository fenced until the submitted request is reconciled. | A successful read did not prove whether the push took effect. |
+| `PUBLICATION_RESULT_UNKNOWN`; an armed draft or reply was not found | Search the authoritative MR or discussion, including the deterministic reply marker, then use an authorized repair if unresolved. | A missing result is not proof that the submitted request was rejected. |
+| `PUBLICATION_READ_UNAVAILABLE`; provider observation failed | Restore read access and retry reconciliation without clearing the marker or issuing a write. | GitLab state could not be observed, which differs from a successful read showing no matching effect. |
+| `REMOTE_BRANCH_CHANGED`; worker-owned pre-push evidence proves the expected ref was rejected | Preserve the remote commit and inspect who changed the branch; do not reset or force-push. | The push did not update the remote, and branch ownership changed. |
+| Matching MR or reply marker found after a lost response | Confirm the observed IID/head or note ID in `jobs get`; do not repeat the write. | Read-only observation is durable confirmation of the already submitted effect. |
+
 ### Recover a confirmed branch without a draft MR
 
 A confirmed bot push can remain without a draft MR after a definitive draft

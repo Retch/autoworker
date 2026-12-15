@@ -19,6 +19,11 @@ import { assertConfirmedReview, findUniqueOpenBotReview } from "./branch.js";
 
 export type PublicationResult = JobOutcome;
 type FinalPublication = Exclude<PublicationRecord["outcome"], "intent">;
+type ArmedObservation =
+  | { kind: "observed"; effect: ObservedEffect }
+  | { kind: "proven_push_conflict" }
+  | { kind: "unavailable" }
+  | { kind: "unknown"; reason: "PUSH_NOT_CONFIRMED" | "PUBLICATION_RESULT_UNKNOWN" };
 
 class ArtifactUnavailable extends Error {
   constructor(readonly code: "CANDIDATE_ARTIFACT_UNAVAILABLE" | "REPLY_ARTIFACT_UNAVAILABLE") { super(code); }
@@ -187,6 +192,23 @@ export class Publisher {
     return null;
   }
 
+  /** Convert only read-side failures to publication outcomes; storage errors stay visible. */
+  private async observeArmed(job: JobRecord, publication: PublicationRecord): Promise<ArmedObservation> {
+    if (!publication.dispatching) throw new Error("Cannot observe an unarmed publication.");
+    try {
+      const effect = await this.observe(job, await this.binding(job), publication);
+      return effect
+        ? { kind: "observed", effect }
+        : {
+          kind: "unknown",
+          reason: publication.dispatching === "push" ? "PUSH_NOT_CONFIRMED" : "PUBLICATION_RESULT_UNKNOWN",
+        };
+    } catch (error) {
+      if (error instanceof ProvenPushConflict) return { kind: "proven_push_conflict" };
+      return { kind: "unavailable" };
+    }
+  }
+
   private async push(attempt: AttemptRef, job: JobRecord, binding: ResolvedBinding, publication: PublicationRecord) {
     const { branch, target, expectedSha, candidateSha, reviewIid } = publication;
     if (!branch || !target || !candidateSha) throw new JobBlocked("INCOMPLETE_PUSH_INTENT");
@@ -280,6 +302,33 @@ export class Publisher {
     return finishJob(tx, job, "needs_attention", "REMOTE_BRANCH_CHANGED", "conflict");
   }
 
+  /** Persist one read-only observation in the caller's existing transaction. */
+  private async settleObservation(
+    tx: RuntimeTransaction, job: JobRecord, observation: ArmedObservation,
+  ): Promise<TerminalState | null> {
+    if (observation.kind === "proven_push_conflict") {
+      return this.finishProvenPushConflict(tx, job);
+    }
+    if (observation.kind === "unavailable") {
+      return finishJob(tx, job, "needs_attention", "PUBLICATION_READ_UNAVAILABLE", "ambiguous");
+    }
+    if (observation.kind === "unknown") {
+      return finishJob(tx, job, "needs_attention", observation.reason, "ambiguous");
+    }
+    try {
+      await recordEffect(tx, job, observation.effect);
+      return null;
+    } catch (error) {
+      if (error instanceof WorkLinkConflict) {
+        return finishJob(tx, job, "needs_attention", error.code, "conflict");
+      }
+      if (error instanceof PendingBotBranchConflict) {
+        return finishJob(tx, job, "needs_attention", error.code, "conflict");
+      }
+      throw error;
+    }
+  }
+
   private finish(
     attempt: AttemptRef, state: TerminalState, reason: string, outcome: FinalPublication,
   ): Promise<TerminalState> {
@@ -299,31 +348,13 @@ export class Publisher {
       const conflict = publicationConflict(job);
       if (conflict) return this.finish(attempt, "needs_attention", conflict, "conflict");
       if (publication.dispatching) {
-        let observed: ObservedEffect | null;
-        try {
-          observed = await this.observe(job, await this.binding(job), publication);
-        } catch (error) {
-          if (error instanceof ProvenPushConflict) {
-            return inAttempt(this.deps.store, attempt, (tx, owned) => this.finishProvenPushConflict(tx, owned), "settlement");
-          }
-          if (allowRetry && (await read()).job.state !== "cancel_requested") return "retry";
-          return this.finish(attempt, "needs_attention", "PUBLICATION_READ_UNAVAILABLE", "ambiguous");
-        }
-        if (!observed) {
-          const reason = publication.dispatching === "push" ? "PUSH_NOT_CONFIRMED" : "PUBLICATION_RESULT_UNKNOWN";
-          return this.finish(attempt, "needs_attention", reason, "ambiguous");
-        }
-        try {
-          await this.record(attempt, observed);
-        } catch (error) {
-          if (error instanceof WorkLinkConflict) {
-            return this.finish(attempt, "needs_attention", error.code, "conflict");
-          }
-          if (!(error instanceof PendingBotBranchConflict)) throw error;
-          // Keep the observed request armed: its remote effect is known, but a
-          // conflicting durable owner prevents safely recording or retrying it.
-          return this.finish(attempt, "needs_attention", error.code, "conflict");
-        }
+        const observation = await this.observeArmed(job, publication);
+        if (observation.kind === "unavailable" && allowRetry &&
+            (await read()).job.state !== "cancel_requested") return "retry";
+        const settled = await inAttempt(
+          this.deps.store, attempt, (tx, owned) => this.settleObservation(tx, owned, observation), "settlement",
+        );
+        if (settled) return settled;
         continue;
       }
       if (job.state === "cancel_requested") return this.finish(attempt, "cancelled", "RUN_CANCELLED", "confirmed");
@@ -388,35 +419,9 @@ export class Publisher {
     const publication = await readPublication(tx, job.id);
     if (!publication) return;
     if (publication.dispatching) {
-      let observed: ObservedEffect | null;
-      try {
-        observed = await this.observe(job, await this.binding(job), publication);
-      } catch (error) {
-        if (error instanceof ProvenPushConflict) {
-          await this.finishProvenPushConflict(tx, job);
-          return;
-        }
-        await finishJob(tx, job, "needs_attention", "PUBLICATION_READ_UNAVAILABLE", "ambiguous");
-        return;
-      }
-      if (!observed) {
-        const reason = publication.dispatching === "push" ? "PUSH_NOT_CONFIRMED" : "PUBLICATION_RESULT_UNKNOWN";
-        await finishJob(tx, job, "needs_attention", reason, "ambiguous");
-        return;
-      }
-      try {
-        await recordEffect(tx, job, observed);
-      } catch (error) {
-        if (error instanceof WorkLinkConflict) {
-          await finishJob(tx, job, "needs_attention", error.code, "conflict");
-          return;
-        }
-        if (!(error instanceof PendingBotBranchConflict)) throw error;
-        // The preflight in recordEffect runs before publication mutation, so the
-        // confirmed write remains as an armed, fenced observation for repair.
-        await finishJob(tx, job, "needs_attention", error.code, "conflict");
-        return;
-      }
+      const observation = await this.observeArmed(job, publication);
+      const settled = await this.settleObservation(tx, job, observation);
+      if (settled) return;
     }
     const conflict = publicationConflict(await this.deps.store.getJob(job.id, tx) ?? job);
     if (conflict) {

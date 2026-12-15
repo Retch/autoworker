@@ -329,6 +329,13 @@ describe("publication rejection settlement", () => {
     vi.clearAllMocks();
   });
 
+  async function reconcile(fixture: ReturnType<typeof makePublisher>, mode: "active" | "settled") {
+    if (mode === "active") {
+      return fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false);
+    }
+    await fixture.publisher.reconcileSettled(fixture.tx, fixture.state.job);
+  }
+
   it.each([
     {
       name: "candidate without a confirmed push",
@@ -483,6 +490,166 @@ describe("publication rejection settlement", () => {
     if (scenario.name === "cancellation after a confirmed push") {
       expect(fixture.state.publication).toMatchObject({ pushedSha: sha, reviewIid: null, outcome: "confirmed" });
     }
+  });
+
+  it.each(["active", "settled"] as const)("%s recovery preserves an unknown armed push", async mode => {
+    const pushJob = job({
+      action: "implement",
+      approvalId: "00000000-0000-4000-8000-000000000003",
+      reviewIid: null,
+      commentSubject: null,
+      noteId: null,
+      commentActorId: null,
+      commentBodySha: null,
+    });
+    const fixture = makePublisher({
+      initialJob: pushJob,
+      initialPublication: publication({
+        branch: botBranch(pushJob),
+        expectedSha: null,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        dispatching: "push",
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    vi.mocked(remoteHead).mockResolvedValueOnce(null);
+
+    await reconcile(fixture, mode);
+
+    expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "PUSH_NOT_CONFIRMED" });
+    expect(fixture.state.publication).toMatchObject({
+      candidateSha, pushedSha: null, dispatching: "push", outcome: "ambiguous",
+    });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    expect(pushCandidate).not.toHaveBeenCalled();
+  });
+
+  it.each(["active", "settled"] as const)("%s recovery records a lost draft response found by observation", async mode => {
+    const fixture = makePublisher({
+      initialPublication: publication({
+        candidateSha: sha,
+        pushedSha: sha,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        dispatching: "draft",
+      }),
+      providerOptions: { writeEffect: "draft", observedDraft: review },
+    });
+
+    await expect(reconcile(fixture, mode)).resolves.toBe(mode === "active" ? "succeeded" : undefined);
+
+    expect(fixture.state.publication).toMatchObject({
+      pushedSha: sha, reviewIid: review.ref.iid, dispatching: null, outcome: "confirmed",
+    });
+    expect(fixture.executeSql.mock.calls.filter(([sql]) =>
+      typeof sql === "string" && sql.includes("pushed_sha = COALESCE"))).toHaveLength(1);
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(["active", "settled"] as const)("%s recovery records a found reply marker exactly once", async mode => {
+    const observed: ThreadNote = {
+      id: 99,
+      author: { sourceId: source.id, userId: source.policy.botUserId },
+      body: "Observed reply.",
+      system: false,
+      internal: false,
+    };
+    const fixture = makePublisher({
+      initialPublication: publication({
+        candidateSha: null,
+        pushedSha: sha,
+        reviewIid: 13,
+        replyMarker: "reply:lost-response",
+        replyNoteId: null,
+        dispatching: "reply",
+      }),
+      providerOptions: { writeEffect: "reply", observedReply: observed },
+    });
+
+    await expect(reconcile(fixture, mode)).resolves.toBe(mode === "active" ? "succeeded" : undefined);
+
+    expect(fixture.state.publication).toMatchObject({
+      replyMarker: "reply:lost-response", replyNoteId: observed.id, dispatching: null, outcome: "confirmed",
+    });
+    expect(fixture.executeSql.mock.calls.filter(([sql]) =>
+      typeof sql === "string" && sql.includes("pushed_sha = COALESCE"))).toHaveLength(1);
+    expect(fixture.provider.findOrReplyToThread.mock.calls.filter(([, , operation]) =>
+      (operation as { kind: string }).kind === "reply")).toHaveLength(0);
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "unavailable read", error: new Error("provider read unavailable"), reason: "PUBLICATION_READ_UNAVAILABLE" },
+    { name: "successful read with no effect", error: null, reason: "PUBLICATION_RESULT_UNKNOWN" },
+  ] as const)("distinguishes a $name during active and settled recovery", async scenario => {
+    for (const mode of ["active", "settled"] as const) {
+      const fixture = makePublisher({
+        initialPublication: publication({
+          pushedSha: sha,
+          reviewIid: null,
+          reviewUrl: null,
+          reviewHeadSha: null,
+          dispatching: "draft",
+          outcome: "ambiguous",
+        }),
+        providerOptions: { writeEffect: "draft" },
+      });
+      if (scenario.error) fixture.provider.findOpenReviewByBranch.mockRejectedValueOnce(scenario.error);
+
+      await reconcile(fixture, mode);
+
+      expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: scenario.reason });
+      expect(fixture.state.publication).toMatchObject({
+        dispatching: "draft", outcome: "ambiguous", reviewIid: null,
+      });
+      expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+      expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["active", "settled"] as const)("%s recovery settles a proven pre-push refusal as conflict", async mode => {
+    const pushJob = job({
+      action: "implement",
+      approvalId: "00000000-0000-4000-8000-000000000003",
+      reviewIid: null,
+      commentSubject: null,
+      noteId: null,
+      commentActorId: null,
+      commentBodySha: null,
+    });
+    const fixture = makePublisher({
+      initialJob: pushJob,
+      initialPublication: publication({
+        branch: botBranch(pushJob),
+        expectedSha: null,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        dispatching: "push",
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    fixture.worktrees.pushRejectedBeforeUpdate.mockResolvedValue(true);
+
+    await reconcile(fixture, mode);
+
+    expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "REMOTE_BRANCH_CHANGED" });
+    expect(fixture.state.publication).toMatchObject({
+      dispatching: null, outcome: "conflict", pushedSha: null,
+    });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    expect(pushCandidate).not.toHaveBeenCalled();
   });
 
   it.each([
