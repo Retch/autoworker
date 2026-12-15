@@ -9,6 +9,7 @@ import { createEventHandler } from "../../src/workflows/events.js";
 import { resolveConfig } from "../../src/config/resolve.js";
 import { RunControl } from "../../src/worker/control.js";
 import type { AttemptRef } from "../../src/db/store.js";
+import { requestJobCancellation } from "../../src/db/cancellation.js";
 import {
   approvalScope, grantApproval, revokeFromAuthenticatedEvent, revokeOnRevisionChange,
 } from "../../src/workflows/approval.js";
@@ -269,6 +270,81 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     await expect(database.transaction(tx => database.store.claimRun(tx, result.persisted[0].id)))
       .resolves.toBeNull();
     expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("keeps manual cancellation local while a sibling waits for approval withdrawal", async () => {
+    const result = await schedule({});
+    const first = result.persisted[0];
+    if (!first) throw new Error("The approved run was not persisted.");
+    const { rows: [sibling] } = await database.pool.query<{ id: string }>(`
+      INSERT INTO autoworker.jobs
+        (id, delivery_id, approval_id, config_revision, binding_id, work_item_source_id,
+         work_item_project_key, work_item_iid, repository_source_id, repository_key, action, not_before)
+      SELECT $2, delivery_id, approval_id, config_revision, binding_id, work_item_source_id,
+             work_item_project_key, work_item_iid, repository_source_id, repository_key, action, not_before
+      FROM autoworker.jobs WHERE id = $1
+      RETURNING id
+    `, [first.id, randomUUID()]);
+    if (!sibling) throw new Error("The sibling approval job was not inserted.");
+
+    await database.transaction(tx => requestJobCancellation(tx, first.id));
+    const beforeWithdrawal = await database.pool.query<{ id: string; state: string; reasonCode: string | null }>(`
+      SELECT id, state, reason_code AS "reasonCode"
+      FROM autoworker.jobs WHERE id = ANY($1::uuid[]) ORDER BY id
+    `, [[first.id, sibling.id]]);
+    expect(beforeWithdrawal.rows).toEqual([
+      { id: first.id, state: "cancelled", reasonCode: "MANUAL_CANCEL" },
+      { id: sibling.id, state: "waiting", reasonCode: null },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
+    await expect(database.transaction(tx => database.store.getApproval(first.approvalId!, tx)))
+      .resolves.not.toBeNull();
+
+    const withdrawal = {
+      ...result.event,
+      type: "work_item.updated" as const,
+      occurredAt: new Date(start.getTime() + 5_000).toISOString(),
+      workItem: { ...result.event.workItem, labels: [] },
+      changes: { labels: { previous: ["agent:ready"], current: [] } },
+      labelsAdded: [],
+      labelsRemoved: ["agent:ready"],
+    };
+    await database.transaction(tx => revokeFromAuthenticatedEvent(
+      tx, withdrawal, resolveConfig(configSnapshot(result.bindingId, revision)),
+    ));
+    const afterWithdrawal = await database.pool.query<{ id: string; state: string; reasonCode: string | null }>(`
+      SELECT id, state, reason_code AS "reasonCode"
+      FROM autoworker.jobs WHERE id = ANY($1::uuid[]) ORDER BY id
+    `, [[first.id, sibling.id]]);
+    expect(afterWithdrawal.rows).toEqual([
+      { id: first.id, state: "cancelled", reasonCode: "MANUAL_CANCEL" },
+      { id: sibling.id, state: "cancelled", reasonCode: "APPROVAL_LABEL_REMOVED" },
+    ].sort((a, b) => a.id.localeCompare(b.id)));
+  });
+
+  it("preserves the first cancellation cause and timestamp on repeated requests", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query(
+      "UPDATE autoworker.jobs SET state = 'running', attempt_id = $2 WHERE id = $1",
+      [run.id, randomUUID()],
+    );
+    await database.transaction(tx => requestJobCancellation(tx, run.id));
+    const first = await database.pool.query<{ cancelRequestedAt: Date; reasonCode: string }>(
+      'SELECT cancel_requested_at AS "cancelRequestedAt", reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    await expect(database.transaction(tx => requestJobCancellation(tx, run.id))).resolves.toBe(false);
+    const repeated = await database.pool.query<{ cancelRequestedAt: Date; reasonCode: string; state: string; terminalAt: Date | null }>(
+      'SELECT cancel_requested_at AS "cancelRequestedAt", reason_code AS "reasonCode", state, terminal_at AS "terminalAt" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    expect(repeated.rows[0]).toMatchObject({
+      cancelRequestedAt: first.rows[0].cancelRequestedAt,
+      reasonCode: "MANUAL_CANCEL",
+      state: "cancel_requested",
+      terminalAt: null,
+    });
   });
 
   it("blocks a late generation-one result from publishing after generation two is approved", async () => {

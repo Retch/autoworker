@@ -43,19 +43,6 @@ export class RunControl {
     private readonly providers: ProviderRegistry,
   ) {}
 
-  /** Manual cancellation only affects this job. */
-  async requestCancellation(jobId: string): Promise<boolean> {
-    const result = await this.store.transaction(tx => tx.executeSql(`
-      UPDATE autoworker.jobs
-      SET state = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN 'cancelled' ELSE 'cancel_requested' END,
-          terminal_at = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN clock_timestamp() END,
-          cancel_requested_at = clock_timestamp(), reason_code = 'MANUAL_CANCEL'
-      WHERE id = $1 AND terminal_at IS NULL AND state <> 'cancel_requested'
-      RETURNING id
-    `, [jobId]));
-    return result.rows.length === 1;
-  }
-
   /** Commit the possibility of a live child before launching it. */
   async recordRunnerStarting(attempt: AttemptRef): Promise<void> {
     await attempt.transaction(async tx => {

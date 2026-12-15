@@ -29,6 +29,14 @@ Autoworker V1 routes authorized GitLab issue and review events to a single
 OpenCode ACP worker. Changes go to a bot branch and draft merge request for
 human review.
 
+`jobs cancel` requests cancellation for only the named job. An unclaimed waiting
+job becomes terminal immediately; a claimed or running job becomes
+`cancel_requested` until its runner stops and any submitted publication is
+reconciled. Approval withdrawal revokes that approval generation, while an
+incompatible binding change cancels jobs affected by that binding. Re-approval
+creates a new generation and never reactivates an earlier attempt. The first
+cancellation cause and request time are retained for operator reporting.
+
 If a bot push is confirmed but draft merge request creation has not completed,
 Autoworker retains the confirmed branch identity. A newly approved implementation
 may continue from that branch after verifying its ownership and exact remote

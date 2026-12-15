@@ -1,9 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { requestJobCancellation } from "../db/cancellation.js";
 import { readPublication } from "../db/publication.js";
 import type { RuntimeStore } from "../db/store.js";
-import type { ConfigRepository } from "../config/revisions.js";
-import { createProviderRegistry } from "../providers/registry.js";
-import { RunControl } from "../worker/control.js";
 import { CliError } from "./errors.js";
 
 function jobId(id: string): string {
@@ -47,7 +45,8 @@ export async function waitForJob(store: RuntimeStore, id: string, timeout: numbe
   }
 }
 
-export async function cancelJob(store: RuntimeStore, repo: ConfigRepository, id: string) {
-  const changed = await new RunControl(store, repo, createProviderRegistry()).requestCancellation(jobId(id));
+export async function cancelJob(store: RuntimeStore, id: string) {
+  id = jobId(id);
+  const changed = await store.transaction(tx => requestJobCancellation(tx, id));
   return { ...await getJob(store, id), cancellationChanged: changed };
 }

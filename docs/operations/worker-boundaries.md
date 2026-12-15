@@ -357,12 +357,18 @@ cancelled job.
   `worker.cleanupWorktrees()` to clear settled job directories. Keep pending
   job artifacts across restarts. Stop or restart the container if runner
   cleanup is unconfirmed; only the replacement process should clean its files.
-- The CLI can call `RunControl.requestCancellation` and combine
-  `RuntimeStore.getJob` with `readPublication` in a store transaction. Show
-  cancellation and runner start/stop timestamps, check result, completed
-  steps, recorded push and observed MR SHAs, review/reply IDs, and any
-  unresolved dispatch separately. Retain `needs_attention` records for
-  operator reconciliation. An unresolved terminal dispatch is a stop for
-  that repository: verify its effect in GitLab before clearing the fence
-  through an authorized administrative repair. Do not force-restore its
-  pg-boss job or delete its intent to make the queue move.
+- `jobs cancel` uses the shared cancellation transition for only the named
+  job, then reads the job and publication as one snapshot. An unclaimed
+  waiting job becomes terminal immediately; a claimed or running job enters
+  `cancel_requested` and remains nonterminal until the runner stops and any
+  submitted publication is reconciled. The first cause and request timestamp
+  are preserved. Approval withdrawal instead revokes its generation, and an
+  incompatible binding change affects jobs under that binding; neither scope
+  is merged with manual cancellation. Show cancellation and runner start/stop
+  timestamps, check result, completed steps, recorded push and observed MR
+  SHAs, review/reply IDs, and any unresolved dispatch separately. Retain
+  `needs_attention` records for operator reconciliation. An unresolved
+  terminal dispatch is a stop for that repository: verify its effect in
+  GitLab before clearing the fence through an authorized administrative
+  repair. Do not force-restore its pg-boss job or delete its intent to make
+  the queue move.

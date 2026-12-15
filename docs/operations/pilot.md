@@ -264,10 +264,16 @@ Use `aw_admin jobs list --output json` and `jobs get <id>` through the same
 wrapper. List returns up to 50 jobs; pass the returned `nextCursor` as
 `--before`. `jobs wait <id> --timeout <seconds>` returns status 3 if unfinished
 at the deadline and does not request cancellation. `jobs cancel <id>` records
-a cancellation request. Compare `cancelRequestedAt`, `runnerStartedAt` and
+a cancellation request for that job only. An unclaimed waiting job becomes
+terminal immediately; a claimed or running job remains `cancel_requested`
+until runner shutdown and publication reconciliation are known. Compare the
+first cause and `cancelRequestedAt` with `runnerStartedAt` and
 `runnerStoppedAt` with `completedSteps`, `checkResult` and the separate
 publication object. Inspect the pushed and observed SHAs, MR URL/IID, reply
 note ID, and any `dispatching` value before drawing conclusions about writes.
+Approval withdrawal revokes a generation; an incompatible binding change
+cancels jobs affected by that binding. Re-approval creates a distinct
+generation and does not resume a cancelled attempt.
 
 For definitive provider rejections, use the reason code to guide correction:
 

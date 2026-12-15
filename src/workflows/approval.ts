@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { repositoryKey, resolveConfig, type ResolvedBinding, type ResolvedConfig } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
+import { CANCELLATION_ASSIGNMENTS } from "../db/cancellation.js";
 import type { ActiveRevisionChange, RuntimeTransaction } from "../db/store.js";
 import type { NormalizedEvent, WorkItem, WorkItemRef } from "../providers/contracts.js";
 import { compatibleBinding } from "./route.js";
@@ -91,10 +92,7 @@ async function revokeGenerations(
       RETURNING id
     )
     UPDATE autoworker.jobs
-    SET state = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN 'cancelled' ELSE 'cancel_requested' END,
-        terminal_at = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN clock_timestamp() ELSE NULL END,
-        cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp()),
-        reason_code = COALESCE(CASE WHEN state = 'cancel_requested' THEN reason_code END, $2)
+    SET ${CANCELLATION_ASSIGNMENTS}
     WHERE approval_id IN (SELECT id FROM revoked) AND terminal_at IS NULL
   `, [bindingId, reason, scope?.workItemProjectKey ?? null, scope?.workItemIid ?? null,
     through ?? null, observedAt ?? null, approvalId ?? null]);
@@ -143,11 +141,9 @@ export function revokeOnRevisionChange(config: ConfigRepository): ActiveRevision
       await revokeGenerations(tx, id, "BINDING_CHANGED");
       await tx.executeSql(`
         UPDATE autoworker.jobs
-        SET state = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN 'cancelled' ELSE 'cancel_requested' END,
-            terminal_at = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN clock_timestamp() END,
-            cancel_requested_at = clock_timestamp(), reason_code = 'BINDING_CHANGED'
+        SET ${CANCELLATION_ASSIGNMENTS}
         WHERE binding_id = $1 AND terminal_at IS NULL AND state <> 'cancel_requested'
-      `, [id]);
+      `, [id, "BINDING_CHANGED"]);
     }
   };
 }

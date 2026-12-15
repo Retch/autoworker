@@ -124,7 +124,7 @@ async function main(args: string[]): Promise<void> {
       }
       case "jobs cancel":
         check(1);
-        data = await withJobs(store => cancelJob(store, repo, operands[0]));
+        data = await withJobs(store => cancelJob(store, operands[0]));
         break;
       case "doctor": {
         check(0, "revision");
