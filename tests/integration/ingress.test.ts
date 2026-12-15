@@ -4,7 +4,7 @@ import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revision
 import { EVENT_QUEUE, RuntimeQueue } from "../../src/queue/pg-boss.js";
 import { DeliveryAcceptor } from "../../src/webhooks/accept.js";
 import type { NormalizedEvent } from "../../src/providers/contracts.js";
-import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
+import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
 import { normalizedEvent, revision, source } from "../support/fixtures.js";
 import type { RuntimeTransaction } from "../../src/db/store.js";
@@ -32,7 +32,7 @@ const configSnapshot: ConfigSnapshot = {
   ]),
 };
 
-describe("PostgreSQL webhook ingress", () => {
+describeDatabase("PostgreSQL webhook ingress", () => {
   let database: IsolatedTestDatabase;
   let originalRevision: string | null = null;
   const deliveryIds: string[] = [];

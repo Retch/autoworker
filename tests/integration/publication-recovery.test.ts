@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { IsolatedTestDatabase } from "../support/database.js";
-import { openIsolatedTestDatabase } from "../support/database.js";
+import { describeDatabase, openIsolatedTestDatabase } from "../support/database.js";
 import type { RuntimeTransaction } from "../../src/db/store.js";
 import { finishRejectedEffect } from "../../src/db/publication.js";
 
-describe("PostgreSQL publication rejection recovery", () => {
+describeDatabase("PostgreSQL publication rejection recovery", () => {
   let database: IsolatedTestDatabase;
   const createdJobs: string[] = [];
 

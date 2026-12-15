@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
-import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
+import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
 import { approvedIssue, normalizedEvent, revision, source } from "../support/fixtures.js";
 import { createEventHandler } from "../../src/workflows/events.js";
@@ -45,7 +45,7 @@ function configSnapshot(configRevision: string, waitSeconds?: number, profileId 
   };
 }
 
-describe("PostgreSQL approval scheduling and live authorization", () => {
+describeDatabase("PostgreSQL approval scheduling and live authorization", () => {
   let database: IsolatedTestDatabase;
   let originalRevision: string | null = null;
   const deliveryIds: string[] = [];

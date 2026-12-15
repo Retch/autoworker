@@ -1,10 +1,13 @@
 import { Pool, type PoolClient } from "pg";
+import { describe } from "vitest";
 import { migrateRuntime } from "../../src/db/migrate.js";
 import { RuntimeStore, type RuntimeTransaction } from "../../src/db/store.js";
 
 const DATABASE_URL_VARIABLE = "AUTOWORKER_TEST_DATABASE_URL";
 const DATABASE_NAME_PATTERN = /^autoworker_test(?:_[a-z0-9][a-z0-9_-]*)?$/u;
 const SERIALIZATION_LOCK_KEY = 7810048597712304n;
+
+export const describeDatabase = describe.skipIf(!process.env[DATABASE_URL_VARIABLE]);
 
 export interface IsolatedTestDatabase {
   readonly pool: Pool;
@@ -17,11 +20,14 @@ export interface IsolatedTestDatabase {
 
 function requiredTestDatabaseUrl(): URL {
   const raw = process.env[DATABASE_URL_VARIABLE];
-  if (!raw) {
+  if (raw === undefined || raw === "") {
     throw new Error(
       `${DATABASE_URL_VARIABLE} is required for PostgreSQL integration tests. ` +
       "Create a dedicated disposable database named autoworker_test (or autoworker_test_<suffix>) and set its URL explicitly.",
     );
+  }
+  if (raw.trim() !== raw) {
+    throw new Error(`${DATABASE_URL_VARIABLE} must be a valid PostgreSQL connection URL.`);
   }
   let url: URL;
   try {
@@ -32,7 +38,15 @@ function requiredTestDatabaseUrl(): URL {
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
     throw new Error(`${DATABASE_URL_VARIABLE} must use the postgres: or postgresql: protocol.`);
   }
-  const database = decodeURIComponent(url.pathname.slice(1));
+  let database: string;
+  try {
+    database = decodeURIComponent(url.pathname.slice(1));
+  } catch {
+    throw new Error(
+      `${DATABASE_URL_VARIABLE} must name a dedicated disposable database matching ` +
+      "`autoworker_test` or `autoworker_test_<suffix>`; refusing any other database.",
+    );
+  }
   if (!DATABASE_NAME_PATTERN.test(database)) {
     throw new Error(
       `${DATABASE_URL_VARIABLE} must name a dedicated disposable database matching ` +

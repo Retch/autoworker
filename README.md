@@ -110,28 +110,43 @@ usage errors, and `3` for an expired `jobs wait` (the job keeps running).
 For details on creating and rotating Podman secrets, see
 [Prepare persistent inputs and credentials](docs/operations/pilot.md#prepare-persistent-inputs-and-credentials).
 
-## Test prerequisites and commands
+## Tests
 
-The unit/provider suites use sanitized payloads, the local fake provider, and
-controlled HTTP responses. They do not call a live GitLab instance, use real
-credentials, or make real model requests. Run focused suites with:
-
-```bash
-npx vitest run tests/config tests/providers tests/workflows tests/worker tests/support/fake-provider.test.ts tests/runner/acp.test.ts tests/runner/process.test.ts tests/runner/worktree.test.ts
-```
-
-PostgreSQL integration suites use the real runtime migrations and transactions.
-They require an explicitly configured, disposable database whose name is
-`autoworker_test` or `autoworker_test_<suffix>`; the test harness refuses an
-unset URL or any other database name and serializes cooperating test processes.
-It does not truncate shared tables. Create a fresh local database, then set the
-URL and run the complete suite:
+Use `npm test` as the standard test-suite entry point, then run type checking
+separately:
 
 ```bash
-export AUTOWORKER_TEST_DATABASE_URL='postgresql://<test-user>:<test-password>@127.0.0.1:5432/autoworker_test'
 npm test
 npm run typecheck
 ```
+
+The unit/provider suites use sanitized payloads, the local fake provider, and
+controlled HTTP responses. They do not call a live GitLab instance, use real
+credentials, or make real model requests. The review integration suite is also
+database-independent.
+
+The four PostgreSQL integration suites use the real runtime migrations and
+transactions. At Vitest collection time they are skipped only when
+`AUTOWORKER_TEST_DATABASE_URL` is unset or empty; skipping does not attempt a
+database connection. A non-empty value opts those suites in. Malformed or
+whitespace values, unsupported protocols, unapproved database names, connection
+or authentication failures, and lost database identity or advisory locks fail
+the tests instead of skipping them. The direct database helper is stricter:
+calling it with an unset or empty explicit test URL throws, and it never falls
+back to `DATABASE_URL`.
+
+To run all four PostgreSQL suites, provide the explicit URL of a disposable
+database named `autoworker_test` or `autoworker_test_<suffix>`:
+
+```bash
+export AUTOWORKER_TEST_DATABASE_URL='postgresql://<test-user>:<test-password>@127.0.0.1:5432/autoworker_test'
+```
+
+The database test harness verifies the connected database identity and holds a
+session advisory lock to serialize cooperating test processes. Fixtures use
+unique identifiers, clean up only rows they created, and do not truncate or
+reset a shared schema. Repeated test runs can use the same explicitly
+disposable database.
 
 The fake ACP process tests rely on POSIX process-group signals. Run them on
 Linux (or another compatible POSIX host); they do not launch a real model.

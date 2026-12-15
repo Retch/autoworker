@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
+import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import {
   botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication,
   PendingBotBranchConflict, recordEffect, recordPendingBotBranch, retirePendingBotBranch,
@@ -28,7 +28,7 @@ const shaB = "c".repeat(40);
 const testIidBase = 1_000_000 + Number.parseInt(randomUUID().replaceAll("-", "").slice(0, 7), 16);
 let generatedIid = 0;
 
-describe("PostgreSQL pending bot-branch recovery", () => {
+describeDatabase("PostgreSQL pending bot-branch recovery", () => {
   let database: IsolatedTestDatabase;
   let pool: Pool;
   let store: RuntimeStore;
