@@ -245,7 +245,10 @@ transactions: `tests/integration/ingress.test.ts`,
 `tests/integration/linked-branch-evidence.test.ts`, and
 `tests/integration/work-link-migration.test.ts`. Their suites are skipped only
 when `AUTOWORKER_TEST_DATABASE_URL` is unset or empty; skipping does not attempt
-a database connection.
+a database connection. The original Plan 02 set was four files: ingress,
+approval, pending-branch recovery, and publication recovery. Plan 03's
+linked-branch-evidence migration added `linked-branch-evidence.test.ts` and
+`work-link-migration.test.ts`, bringing the current count to six.
 
 A non-empty `AUTOWORKER_TEST_DATABASE_URL` opts the six PostgreSQL-backed
 files in. Malformed or whitespace values, unsupported protocols, unapproved
