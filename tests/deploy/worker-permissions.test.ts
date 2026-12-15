@@ -5,10 +5,19 @@ import { parse } from "yaml";
 interface ComposeService {
   cap_add?: unknown;
   cap_drop?: unknown;
+  environment?: Record<string, unknown> | string[];
+  networks?: string[] | Record<string, unknown>;
+  pid?: string;
+  ports?: unknown;
+  read_only?: boolean;
+  secrets?: unknown[];
+  volumes?: unknown[];
 }
 
 interface ComposeFile {
+  networks?: Record<string, { internal?: boolean }>;
   services?: Record<string, ComposeService>;
+  volumes?: Record<string, { name?: string }>;
 }
 
 const expectedWorkerCapabilities = new Set([
@@ -42,6 +51,41 @@ function quadletContainerCapabilities(content: string): Set<string> {
   return normalizeCapabilities(capabilityLine?.slice("AddCapability=".length));
 }
 
+function quadletContainerDirectives(content: string, key: string): string[] {
+  let inContainer = false;
+  const values: string[] = [];
+
+  for (const line of content.split(/\r?\n/u)) {
+    const heading = line.match(/^\[([^\]]+)\]$/u);
+    if (heading) {
+      inContainer = heading[1] === "Container";
+    } else if (inContainer && line.startsWith(`${key}=`)) {
+      values.push(line.slice(key.length + 1));
+    }
+  }
+
+  return values;
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+function secretSources(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(entry => {
+    if (typeof entry === "string") return [entry];
+    if (entry && typeof entry === "object" && typeof (entry as { source?: unknown }).source === "string") {
+      return [(entry as { source: string }).source];
+    }
+    return [];
+  });
+}
+
+function quadletEnvironment(content: string): string[] {
+  return quadletContainerDirectives(content, "Environment").flatMap(value => value.split(/\s+/u));
+}
+
 function doctorCommand(markdown: string): string | undefined {
   const commands = [...markdown.matchAll(/```bash\r?\n([\s\S]*?)```/gu)].map(match => match[1]);
   return commands.find(command =>
@@ -49,6 +93,92 @@ function doctorCommand(markdown: string): string | undefined {
 }
 
 describe("worker deployment capabilities", () => {
+  it("keeps database and runner private in both launchers", async () => {
+    const [composeText, postgresQuadlet, dispatcherQuadlet, workerQuadlet, privateNetwork, runtimeVolume] = await Promise.all([
+      readFile(new URL("../../compose.yaml", import.meta.url), "utf8"),
+      readFile(new URL("../../deploy/quadlet/autoworker-postgres.container", import.meta.url), "utf8"),
+      readFile(new URL("../../deploy/quadlet/autoworker-dispatcher.container", import.meta.url), "utf8"),
+      readFile(new URL("../../deploy/quadlet/autoworker-worker.container", import.meta.url), "utf8"),
+      readFile(new URL("../../deploy/quadlet/autoworker-private.network", import.meta.url), "utf8"),
+      readFile(new URL("../../deploy/quadlet/autoworker-runtime.volume", import.meta.url), "utf8"),
+    ]);
+
+    const compose = parse(composeText) as ComposeFile;
+    const services = compose.services ?? {};
+    const postgres = services.postgres;
+    const dispatcher = services.dispatcher;
+    const worker = services.worker;
+    expect(Object.keys(services).sort()).toEqual(["dispatcher", "postgres", "worker"]);
+
+    expect(compose.networks?.private?.internal).toBe(true);
+    expect(strings(postgres?.networks)).toEqual(["private"]);
+    expect(strings(dispatcher?.networks)).toContain("private");
+    expect(strings(worker?.networks)).toContain("private");
+    expect(postgres?.ports ?? []).toEqual([]);
+    expect(dispatcher?.ports).toEqual(["127.0.0.1:8080:8080"]);
+    expect(worker?.ports ?? []).toEqual([]);
+
+    const composeVolumes = (service: ComposeService | undefined) => strings(service?.volumes);
+    expect(composeVolumes(worker)).toContain("autoworker-runtime:/var/lib/autoworker");
+    expect(compose.volumes?.["autoworker-runtime"]?.name).toBe("autoworker-runtime");
+    expect(composeVolumes(dispatcher)).toContain("${HOME}/.local/share/autoworker/config.git:/config:ro,z");
+    expect(composeVolumes(worker)).toContain("${HOME}/.local/share/autoworker/config.git:/config:ro,z");
+    expect(composeVolumes(dispatcher).some(volume => volume.includes("/secrets/webhooks:/run/autoworker-webhooks:ro"))).toBe(true);
+    expect(composeVolumes(dispatcher).some(volume => volume.includes("/secrets/models:"))).toBe(false);
+    expect(composeVolumes(worker).some(volume => volume.includes("/secrets/models:/run/autoworker-models:ro"))).toBe(true);
+    expect(composeVolumes(worker).some(volume => volume.includes("/secrets/webhooks:"))).toBe(false);
+
+    expect(postgres?.read_only).not.toBe(true);
+    expect(dispatcher?.read_only).toBe(true);
+    expect(worker?.read_only).toBe(true);
+    expect(worker?.pid).toBe("private");
+    const composeEnvironment = (service: ComposeService | undefined) =>
+      service?.environment as Record<string, unknown>;
+    expect(composeEnvironment(postgres)?.POSTGRES_USER).toBe("postgres");
+    expect(composeEnvironment(dispatcher)?.PGUSER).toBe("autoworker_dispatcher");
+    expect(composeEnvironment(worker)?.PGUSER).toBe("autoworker_worker");
+    expect(secretSources(postgres?.secrets)).toEqual([
+      "autoworker-postgres-db", "autoworker-dispatcher-db", "autoworker-worker-db",
+    ]);
+    expect(secretSources(dispatcher?.secrets)).toEqual(["autoworker-dispatcher-db"]);
+    expect(secretSources(worker?.secrets)).toEqual(["autoworker-worker-db"]);
+
+    expect(quadletContainerDirectives(postgresQuadlet, "Network")).toEqual(["autoworker-private.network"]);
+    expect(quadletContainerDirectives(dispatcherQuadlet, "Network")).toEqual([
+      "autoworker-egress.network", "autoworker-private.network",
+    ]);
+    expect(quadletContainerDirectives(workerQuadlet, "Network")).toEqual([
+      "autoworker-egress.network", "autoworker-private.network",
+    ]);
+    expect(privateNetwork).toContain("Internal=true");
+    expect(quadletContainerDirectives(postgresQuadlet, "PublishPort")).toEqual([]);
+    expect(quadletContainerDirectives(dispatcherQuadlet, "PublishPort")).toEqual(["127.0.0.1:8080:8080"]);
+    expect(quadletContainerDirectives(workerQuadlet, "PublishPort")).toEqual([]);
+
+    expect(quadletContainerDirectives(dispatcherQuadlet, "Volume")).toContain("%h/.local/share/autoworker/config.git:/config:ro,z");
+    expect(quadletContainerDirectives(workerQuadlet, "Volume")).toContain("%h/.local/share/autoworker/config.git:/config:ro,z");
+    expect(quadletContainerDirectives(workerQuadlet, "Volume")).toContain("autoworker-runtime.volume:/var/lib/autoworker");
+    expect(runtimeVolume).toContain("VolumeName=autoworker-runtime");
+    expect(quadletContainerDirectives(dispatcherQuadlet, "Volume").some(volume => volume.includes("/secrets/webhooks:/run/autoworker-webhooks:ro"))).toBe(true);
+    expect(quadletContainerDirectives(dispatcherQuadlet, "Volume").some(volume => volume.includes("/secrets/models:"))).toBe(false);
+    expect(quadletContainerDirectives(workerQuadlet, "Volume").some(volume => volume.includes("/secrets/models:/run/autoworker-models:ro"))).toBe(true);
+    expect(quadletContainerDirectives(workerQuadlet, "Volume").some(volume => volume.includes("/secrets/webhooks:"))).toBe(false);
+    expect(quadletContainerDirectives(workerQuadlet, "ReadOnly")).toEqual(["true"]);
+    expect(quadletContainerDirectives(dispatcherQuadlet, "ReadOnly")).toEqual(["true"]);
+    expect(quadletContainerDirectives(workerQuadlet, "PodmanArgs")).toContain("--pid=private");
+
+    const postgresEnvironment = quadletEnvironment(postgresQuadlet);
+    const dispatcherEnvironment = quadletEnvironment(dispatcherQuadlet);
+    const workerEnvironment = quadletEnvironment(workerQuadlet);
+    expect(postgresEnvironment).toContain("POSTGRES_USER=postgres");
+    expect(dispatcherEnvironment).toContain("PGUSER=autoworker_dispatcher");
+    expect(workerEnvironment).toContain("PGUSER=autoworker_worker");
+    expect(quadletContainerDirectives(postgresQuadlet, "Secret").map(value => value.split(",")[0]))
+      .toEqual(["autoworker-postgres-db", "autoworker-dispatcher-db", "autoworker-worker-db"]);
+    expect(quadletContainerDirectives(dispatcherQuadlet, "Secret")).toEqual(["autoworker-dispatcher-db,mode=0400"]);
+    expect(quadletContainerDirectives(workerQuadlet, "Secret")).toEqual(["autoworker-worker-db,mode=0400"]);
+  });
+
   it("keeps the worker capability allowlist aligned across Compose, Quadlet, and doctor", async () => {
     const [composeText, workerQuadlet, dispatcherQuadlet, pilot] = await Promise.all([
       readFile(new URL("../../compose.yaml", import.meta.url), "utf8"),

@@ -7,6 +7,21 @@ needed for the pilot; protect other branch patterns and require human review
 to merge. Configure an explicit target repository and a check command that
 can run with the worker image's tooling, if the pilot requires a check.
 
+## Quick startup path
+
+1. Verify the supported host, subordinate UID/GID ranges, and container ID
+   mappings in [host and user-namespace requirements](#host-and-user-namespace-requirements).
+2. Prepare persistent state and the three distinct named database secrets in
+   [persistent inputs and credentials](#prepare-persistent-inputs-and-credentials).
+3. Choose exactly one launcher. Start with [Podman Compose](#compose); use
+   [Quadlet](#quadlet) as the alternate. Never run both against the same state.
+4. Wait for [dispatcher readiness and worker registration](#readiness-and-startup-ownership).
+   `/readyz` can be healthy before configuration is active; webhook requests
+   still receive `NO_ACTIVE_REVISION` until activation.
+5. Import and activate a reviewed, committed configuration revision using the
+   [compare-and-set activation procedure](#activate-a-reviewed-config-revision).
+6. Only then [connect GitLab webhooks](#connect-gitlab).
+
 ## Host and user-namespace requirements
 
 Use a dedicated, unprivileged Linux account with rootless Podman and
@@ -193,8 +208,11 @@ the only durable evidence of a published branch head.
 
 The worker locks and binds its runtime volume, sweeps abandoned runs, cleans
 settled worktrees, and only then registers the run consumer. Worker health
-requires a registered worker and readable runtime queues. ACP launch and model
-use are separate from routine health; use `doctor` for a launch diagnosis.
+requires a registered worker and readable runtime queues. This confirms worker
+registration and queue health, not ACP launch, model access, or successful
+model execution. ACP launch and model use are separate from routine health;
+the scratch-only `doctor` diagnostic below can check an isolated ACP handshake,
+but cannot prove that the model service accepts generation requests.
 
 ## Activate a reviewed config revision
 
@@ -231,12 +249,14 @@ aw_admin() {
 aw_admin config apply --revision "$revision" --expect-revision none --output json
 ```
 
-Use the previous active SHA instead of `none` on subsequent applies. Use the
-same expected-revision check for a rollback. A conflicting activation reports
-`ACTIVE_REVISION_CONFLICT`. Activation validates PAT origin trust, stages locked
-skills, pins the commit, and atomically changes the pointer and revokes
-incompatible bindings. Already accepted jobs continue to reference their
-original committed revisions, subject to the live binding/approval fences.
+Use the full previous active commit SHA as the compare-and-set expectation on
+subsequent applies. Roll back only to a previously reviewed committed SHA,
+using the same expected-revision check; never activate a working tree. A
+conflicting activation reports `ACTIVE_REVISION_CONFLICT`. Activation validates
+PAT origin trust, stages locked skills, pins the commit, and atomically changes
+the pointer and revokes incompatible bindings. Already accepted jobs continue
+to reference their original committed revisions, subject to the live
+binding/approval fences.
 
 ## Connect GitLab
 
