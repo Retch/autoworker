@@ -189,6 +189,13 @@ require a supported Linux host with the documented worker prerequisites and an
 isolated Fedora worker environment; report them separately from automated
 mock coverage.
 
+## Contributing
+
+When contributing, update affected documentation with each change. See
+[AGENTS.md](AGENTS.md) for repository guidance and the
+[Autoworker configuration skill](.agents/skills/autoworker-config/SKILL.md)
+for V1 configuration work.
+
 ## V1 foundation handoff
 
 ### GitLab PAT trust

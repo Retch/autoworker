@@ -4,11 +4,19 @@ Use English for all project artifacts, including documentation, agent instructio
 
 ## Project plans
 
-Store approved implementation plans in `docs/plans/` using `YYYY-MM-DD-<topic>.md`. Keep plans under version control and update the existing plan when decisions change.
+Store approved implementation plans in `docs/plans/` using `YYYY-MM-DD-<topic>.md`. Keep plans under version control.
 
-## Keeping the README up to date
+## Keep documentation current
 
-Update `README.md` in the same change when user-facing behavior, setup, or documented architecture changes. Update the Mermaid diagram whenever a change affects the components or flows it shows.
+- For every change, update affected documentation in the same change.
+- Update `README.md` for changes to behavior, setup, development, tests, or architecture.
+- Update the Mermaid diagram when components or flows change.
+- Update operations documentation for deployment, diagnostics, or recovery changes.
+- Update existing plans in place when decisions change.
+- Keep schemas, examples, and configuration-authoring skills aligned.
+- Document internal behavior where maintainers will look.
+- Remove obsolete documentation.
+- Avoid unrelated documentation churn.
 
 ## Authoring Autoworker configuration
 
