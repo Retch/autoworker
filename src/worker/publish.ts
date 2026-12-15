@@ -261,7 +261,14 @@ export class Publisher {
           const reason = publication.dispatching === "push" ? "PUSH_NOT_CONFIRMED" : "PUBLICATION_RESULT_UNKNOWN";
           return this.finish(attempt, "needs_attention", reason, "ambiguous");
         }
-        await this.record(attempt, observed);
+        try {
+          await this.record(attempt, observed);
+        } catch (error) {
+          if (!(error instanceof PendingBotBranchConflict)) throw error;
+          // Keep the observed request armed: its remote effect is known, but a
+          // conflicting durable owner prevents safely recording or retrying it.
+          return this.finish(attempt, "needs_attention", error.code, "conflict");
+        }
         continue;
       }
       if (job.state === "cancel_requested") return this.finish(attempt, "cancelled", "RUN_CANCELLED", "confirmed");

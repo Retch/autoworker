@@ -7,9 +7,9 @@ import {
   botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication, recordEffect,
   recordPendingBotBranch, retirePendingBotBranch,
 } from "../../src/db/publication.js";
-import { RuntimeStore, type JobRecord } from "../../src/db/store.js";
+import { RuntimeStore, type JobRecord, type RuntimeTransaction } from "../../src/db/store.js";
 import { Publisher } from "../../src/worker/publish.js";
-import { remoteHead } from "../../src/worker/git.js";
+import { pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { resolveConfig } from "../../src/config/resolve.js";
 
 vi.mock("../../src/worker/git.js", () => ({
@@ -109,6 +109,48 @@ integration("PostgreSQL pending bot-branch recovery", () => {
     ]);
     const { rows: [job] } = await pool.query("SELECT * FROM autoworker.jobs WHERE id = $1", [id]);
     return { id, attemptId, job: await store.getJob(id) };
+  }
+
+  function attemptFor(job: JobRecord) {
+    const transaction = <T>(action: (tx: RuntimeTransaction) => Promise<T>) => store.transaction(action);
+    return {
+      jobId: job.id,
+      attemptId: job.attemptId!,
+      signal: new AbortController().signal,
+      transaction,
+      settlementTransaction: transaction,
+      assertQueueClaim: vi.fn(async () => undefined),
+    };
+  }
+
+  function implementationBinding(repositoryKey: string) {
+    const source = {
+      id: "gitlab",
+      provider: "gitlab",
+      baseUrl: "https://gitlab.example.com",
+      projectId: 5,
+      policy: { botUserId: 900, authorizedActorIds: [17] },
+    };
+    return {
+      enabled: true,
+      repositoryKey,
+      repository: source,
+      workItems: source,
+    };
+  }
+
+  function botReview(branch: string, iid: number) {
+    return {
+      ref: { sourceId: "gitlab", projectId: 5, kind: "review", iid },
+      state: "opened",
+      author: { sourceId: "gitlab", userId: 900 },
+      sourceProjectId: 5,
+      sourceBranch: branch,
+      targetBranch: "main",
+      headSha: shaA,
+      draft: true,
+      url: `https://gitlab.example.com/project/-/merge_requests/${iid}`,
+    };
   }
 
   async function insertPushIntent(id: string, branch: string, dispatching: "push" | "draft" | null = "push") {
@@ -280,6 +322,211 @@ integration("PostgreSQL pending bot-branch recovery", () => {
       .toMatchObject({ confirmedSha: shaA });
   });
 
+  it("reconciles an accepted push after restart in the same transaction as ownership, then drafts once", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 116 });
+    const branch = botBranch(original.job!);
+    createdLinkBranches.push(branch);
+    await insertPushIntent(original.id, branch);
+    const review = botReview(branch, 116);
+    const binding = implementationBinding(original.job!.repositoryKey);
+    const ownershipObservedBeforeDraft = vi.fn(async () => {
+      const { rows: [publication] } = await pool.query(
+        "SELECT pushed_sha, dispatching FROM autoworker.publications WHERE job_id = $1", [original.id],
+      );
+      const pending = await store.transaction(tx =>
+        findPendingBotBranch(tx, original.job!.repositoryKey, branch));
+      expect(publication).toEqual({ pushed_sha: shaA, dispatching: null });
+      expect(pending).toMatchObject({ confirmedSha: shaA, confirmedApprovalId: original.job!.approvalId });
+    });
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        defaultBranch: "main",
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+      findOpenReviewByBranch: vi.fn(async () => null),
+      createDraftReview: vi.fn(async (
+        _source: unknown,
+        _request: unknown,
+        dispatch: <T>(begin: () => Promise<T>) => Promise<T>,
+      ) => {
+        await ownershipObservedBeforeDraft();
+        return dispatch(async () => review);
+      }),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", binding]]),
+    } as never);
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValue(shaA);
+    const pushCalls = vi.mocked(pushCandidate).mock.calls.length;
+    const dependencies = {
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {
+        guardedDispatch: vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
+          async <T>(begin: () => Promise<T>) => {
+            await preflight?.();
+            return begin();
+          }),
+      } as never,
+      providers: { get: () => provider } as never,
+      worktrees: {
+        pushRejectedBeforeUpdate: vi.fn(async () => false),
+        repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
+        pushRejectionPath: vi.fn(() => "/private/push-rejected"),
+      } as never,
+    };
+    const attempt = attemptFor(original.job!);
+    const publisher = new Publisher(dependencies);
+
+    await expect(publisher.resumePublication(original.id, attempt)).resolves.toBe("succeeded");
+    await expect(new Publisher(dependencies).resumePublication(original.id, attempt)).resolves.toBe("succeeded");
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, review_iid, review_url, review_head_sha, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [original.id]);
+    expect(publication).toEqual({
+      candidate_sha: shaA,
+      pushed_sha: shaA,
+      review_iid: 116,
+      review_url: review.url,
+      review_head_sha: shaA,
+      dispatching: null,
+      outcome: "confirmed",
+    });
+    expect(await store.transaction(tx =>
+      findPendingBotBranch(tx, original.job!.repositoryKey, branch))).toBeNull();
+    expect(ownershipObservedBeforeDraft).toHaveBeenCalledTimes(1);
+    expect(provider.createDraftReview).toHaveBeenCalledTimes(1);
+    expect(pushCandidate).toHaveBeenCalledTimes(pushCalls);
+    const { rows: [job] } = await pool.query(
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [original.id],
+    );
+    expect(job.completed_steps).toEqual(["pushed", "draft_created"]);
+  });
+
+  it("records a recovered push after cancellation without creating its draft", async () => {
+    const cancelled = await createJob({ state: "cancel_requested", attempt: true, itemIid: 122 });
+    const branch = botBranch(cancelled.job!);
+    await insertPushIntent(cancelled.id, branch);
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+      createDraftReview: vi.fn(),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", implementationBinding(cancelled.job!.repositoryKey)]]),
+    } as never);
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValue(shaA);
+    const publisher = new Publisher({
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {} as never,
+      providers: { get: () => provider } as never,
+      worktrees: {
+        pushRejectedBeforeUpdate: vi.fn(async () => false),
+        repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
+      } as never,
+    });
+
+    await expect(publisher.resumePublication(cancelled.id, attemptFor(cancelled.job!))).resolves.toBe("cancelled");
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT pushed_sha, review_iid, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [cancelled.id]);
+    expect(publication).toEqual({
+      pushed_sha: shaA,
+      review_iid: null,
+      dispatching: null,
+      outcome: "confirmed",
+    });
+    expect(await store.transaction(tx =>
+      findPendingBotBranch(tx, cancelled.job!.repositoryKey, branch))).toMatchObject({ confirmedSha: shaA });
+    expect(provider.createDraftReview).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "default target changed",
+      itemIid: 118,
+      defaultBranch: "release",
+      head: shaA,
+      existingReview: false,
+      reason: "PENDING_BRANCH_TARGET_CHANGED",
+    },
+    {
+      label: "matching open MR already exists",
+      itemIid: 119,
+      defaultBranch: "main",
+      head: shaA,
+      existingReview: true,
+      reason: "REVIEW_ALREADY_EXISTS",
+    },
+    {
+      label: "remote head changed after verification",
+      itemIid: 120,
+      defaultBranch: "main",
+      head: shaB,
+      existingReview: false,
+      reason: "REMOTE_BRANCH_CHANGED",
+    },
+  ])("blocks the final draft preflight when $label", async scenario => {
+    const active = await createJob({ state: "publishing", attempt: true, itemIid: scenario.itemIid });
+    const branch = botBranch(active.job!);
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha)
+      VALUES ($1, $2, 'main', $3, NULL, $3)
+    `, [active.id, branch, shaA]);
+    let submitted = 0;
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        defaultBranch: scenario.defaultBranch,
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+      findOpenReviewByBranch: vi.fn(async () =>
+        scenario.existingReview ? botReview(branch, scenario.itemIid) : null),
+      createDraftReview: vi.fn(async (
+        _source: unknown,
+        _request: unknown,
+        dispatch: <T>(begin: () => Promise<T>) => Promise<T>,
+      ) => dispatch(async () => {
+        submitted++;
+        return botReview(branch, scenario.itemIid);
+      })),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", implementationBinding(active.job!.repositoryKey)]]),
+    } as never);
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValue(scenario.head);
+    const publisher = new Publisher({
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {
+        guardedDispatch: vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
+          async <T>(begin: () => Promise<T>) => {
+            await preflight?.();
+            return begin();
+          }),
+      } as never,
+      providers: { get: () => provider } as never,
+      worktrees: { repositoryDirectory: vi.fn(async () => "/private/repository-cache") } as never,
+    });
+
+    await expect(publisher.resumePublication(active.id, attemptFor(active.job!))).resolves.toBe("needs_attention");
+
+    const { rows: [job] } = await pool.query(
+      "SELECT reason_code FROM autoworker.jobs WHERE id = $1", [active.id],
+    );
+    expect(job.reason_code).toBe(scenario.reason);
+    expect(submitted).toBe(0);
+  });
+
   it("blocks adoption while any publication for that bot branch is unresolved", async () => {
     const original = await createJob({ state: "publishing", attempt: true, itemIid: 108 });
     const branch = botBranch(original.job!);
@@ -299,7 +546,30 @@ integration("PostgreSQL pending bot-branch recovery", () => {
       reviewUrl: null,
       replyMarker: null,
       adoptedSha: shaA,
-    }))).rejects.toMatchObject({ code: "PENDING_BRANCH_PUBLICATION_UNRESOLVED" });
+      }))).rejects.toMatchObject({ code: "PENDING_BRANCH_PUBLICATION_UNRESOLVED" });
+  });
+
+  it("does not claim a fresh approval for adoption before its persisted delay", async () => {
+    const original = await createJob({ state: "cancelled", terminal: true, itemIid: 121 });
+    const branch = botBranch(original.job!);
+    await store.transaction(tx =>
+      recordPendingBotBranch(tx, original.job!, branch, "main", shaA, null));
+    const fresh = await createJob({ state: "waiting", itemIid: 121 });
+    expect(fresh.job!.approvalId).not.toBe(original.job!.approvalId);
+    await pool.query(
+      "UPDATE autoworker.jobs SET not_before = clock_timestamp() + interval '1 hour' WHERE id = $1",
+      [fresh.id],
+    );
+
+    await expect(store.transaction(tx => store.claimRun(tx, fresh.id))).resolves.toBeNull();
+    const { rows: [job] } = await pool.query(
+      "SELECT state FROM autoworker.jobs WHERE id = $1", [fresh.id],
+    );
+    expect(job.state).toBe("waiting");
+    const { rows: publications } = await pool.query(
+      "SELECT job_id FROM autoworker.publications WHERE job_id = $1", [fresh.id],
+    );
+    expect(publications).toHaveLength(0);
   });
 
   it("keeps an ambiguous publication fenced even if its dispatch marker was cleared", async () => {
@@ -450,6 +720,66 @@ integration("PostgreSQL pending bot-branch recovery", () => {
     });
     const unrelated = await createJob({ state: "waiting", itemIid: 113 });
     await expect(store.transaction(tx => store.claimRun(tx, unrelated.id))).resolves.toBeNull();
+  });
+
+  it("settles a direct restart push-owner conflict and never retries the observed push", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 117 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch);
+    await pool.query(`
+      INSERT INTO autoworker.pending_bot_branches
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         implementation_binding_id, confirmed_approval_id, target_branch, confirmed_sha, confirmed_job_id)
+      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', 999, 'other-binding',
+        $3, 'main', $4, $5)
+    `, [original.job!.repositoryKey, branch, original.job!.approvalId, shaB, original.id]);
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+      createDraftReview: vi.fn(),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", implementationBinding(original.job!.repositoryKey)]]),
+    } as never);
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValue(shaA);
+    const pushCalls = vi.mocked(pushCandidate).mock.calls.length;
+    const publisher = new Publisher({
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {} as never,
+      providers: { get: () => provider } as never,
+      worktrees: {
+        pushRejectedBeforeUpdate: vi.fn(async () => false),
+        repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
+      } as never,
+    });
+    const attempt = attemptFor(original.job!);
+
+    await expect(publisher.resumePublication(original.id, attempt)).resolves.toBe("needs_attention");
+    const observations = vi.mocked(remoteHead).mock.calls.length;
+    await expect(new Publisher({
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {} as never,
+      providers: { get: () => provider } as never,
+      worktrees: {} as never,
+    }).resumePublication(original.id, attempt)).resolves.toBe("needs_attention");
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [original.id]);
+    expect(publication).toEqual({
+      candidate_sha: shaA,
+      pushed_sha: null,
+      dispatching: "push",
+      outcome: "conflict",
+    });
+    expect(remoteHead).toHaveBeenCalledTimes(observations);
+    expect(provider.createDraftReview).not.toHaveBeenCalled();
+    expect(pushCandidate).toHaveBeenCalledTimes(pushCalls);
   });
 
   it("retains ownership when draft creation is rejected or the job is cancelled", async () => {

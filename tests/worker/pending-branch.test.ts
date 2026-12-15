@@ -14,6 +14,7 @@ import { Publisher } from "../../src/worker/publish.js";
 import { prepareProfileSkills } from "../../src/skills/lock.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { runCheck } from "../../src/worker/check.js";
+import { RunControl } from "../../src/worker/control.js";
 
 vi.mock("../../src/worker/git.js", () => ({
   remoteHead: vi.fn(),
@@ -289,6 +290,11 @@ describe("durable pending bot-branch ownership", () => {
       fetchBase: vi.fn(async () => ({ sha: shaA, defaultBranch: "main" })),
     };
 
+    await expect(verifyPendingBotBranch({
+      job: job(), binding, pending: pending({ targetBranch: "release" }),
+      providers: providers as never, worktrees: worktrees as never,
+    })).rejects.toMatchObject({ code: "PENDING_BRANCH_TARGET_CHANGED" });
+
     vi.mocked(remoteHead).mockResolvedValueOnce(null);
     await expect(verifyPendingBotBranch({
       job: job(), binding, pending: pending(), providers: providers as never, worktrees: worktrees as never,
@@ -368,6 +374,79 @@ describe("durable pending bot-branch ownership", () => {
       job: job(), binding, pending: pending(), providers: { get: () => provider } as never,
       worktrees: {} as never,
     })).rejects.toBe(outage);
+  });
+
+  it("revokes admission when the fresh approval's live label has been withdrawn", async () => {
+    const revision = "c".repeat(40);
+    const currentJob = job({ configRevision: revision });
+    const approvalBinding = {
+      ...binding,
+      workflow: {
+        id: "implementation",
+        action: { type: "implement" },
+        approval: { label: "agent:ready" },
+      },
+    } as unknown as ResolvedBinding;
+    const configSnapshot = {} as never;
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([[approvalBinding.binding.id, approvalBinding]]),
+    } as never);
+    const executeSql = vi.fn(async (sql: string) => ({
+      rows: sql.includes('clock_timestamp()::text AS "observedAt"')
+        ? [{ observedAt: "2026-12-01T10:00:00Z" }]
+        : [],
+    }));
+    const tx = { executeSql } as unknown as RuntimeTransaction;
+    const transaction = async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) => action(tx);
+    const store = {
+      getJob: vi.fn(async () => currentJob),
+      getActiveRevision: vi.fn(async () => revision),
+      getApproval: vi.fn(async () => ({
+        bindingId: currentJob.bindingId,
+        configRevision: revision,
+        workItemSourceId: currentJob.workItemSourceId,
+        workItemProjectKey: currentJob.workItemProjectKey,
+        workItemIid: currentJob.workItemIid,
+        repositoryKey: currentJob.repositoryKey,
+      })),
+    };
+    const provider = {
+      loadWorkItem: vi.fn(async () => ({
+        ref: {
+          kind: "work_item" as const,
+          sourceId: source.id,
+          projectId: source.projectId,
+          iid: currentJob.workItemIid,
+        },
+        state: "open" as const,
+        labels: [],
+        title: "Current item",
+        description: "Current description",
+      })),
+    };
+    const control = new RunControl(
+      store as never,
+      { loadConfig: vi.fn(async () => configSnapshot) } as never,
+      { get: () => provider } as never,
+    );
+    const attempt = {
+      jobId: currentJob.id,
+      attemptId: currentJob.attemptId!,
+      signal: new AbortController().signal,
+      transaction,
+      settlementTransaction: transaction,
+      assertQueueClaim: vi.fn(async () => undefined),
+    };
+
+    await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
+      .rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
+
+    expect(provider.loadWorkItem).toHaveBeenCalledWith(source, {
+      kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid,
+    });
+    expect(executeSql.mock.calls.some(([sql]) => sql.includes("INSERT INTO autoworker.approval_withdrawals"))).toBe(true);
+    expect(executeSql.mock.calls.some(([sql]) => sql.includes("UPDATE autoworker.approval_generations"))).toBe(true);
+    expect(attempt.assertQueueClaim).not.toHaveBeenCalled();
   });
 
   it("never resumes an already cancelled job or reuses its approval", async () => {
