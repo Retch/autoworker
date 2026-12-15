@@ -8,18 +8,25 @@ for ACP and a private container PID namespace. The container should terminate
 if its worker entrypoint dies. Do not share the host PID namespace or mount a
 container-engine socket.
 
-The worker starts ACP through `setpriv`, which clears supplementary groups and
-all capability sets, prevents further privilege gains, and runs it as UID/GID
-12001. ACP runs in its own process group. On stop, the worker sends `SIGTERM`,
-then `SIGKILL` if needed. If the direct runner still does not exit, preserve its
-checkout, mark cleanup unconfirmed, and replace the worker container.
+The trusted worker parent retains `CAP_KILL` so it can signal the ACP process
+group across the UID boundary. This capability belongs only to that parent:
+ACP runs as UID/GID 12001 and starts through `setpriv`, which clears
+supplementary groups and all capability sets, sets `--bounding-set=-all`, and
+prevents further privilege gains. The worker sends `SIGTERM`, then `SIGKILL`
+if needed. With all default capabilities dropped, the worker allowlist is
+`CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP`, `CAP_CHOWN`, `CAP_DAC_OVERRIDE`,
+`CAP_FOWNER`, and `CAP_KILL`; the non-`KILL` entries support setting UID/GID,
+dropping the capability bounding set, and managing worker-owned checkout
+files.
 
-This is best-effort cleanup, not a process-tree guarantee: OpenCode can detach
-children into another session, beyond the process group's signals. Replacing
-the whole container is the fallback when the direct runner will not exit; it
-also terminates processes left in that container. The worker needs the normal
-capabilities for setting UID/GID, dropping the capability bounding set
-(`CAP_SETPCAP`), and managing worker-owned checkout files.
+Process-group cleanup is best-effort, not a process-tree guarantee: OpenCode
+can detach children into another session, beyond the process group's signals.
+If signaling or confirming the direct runner's exit fails, cleanup is
+unconfirmed; do not swallow `EPERM` or treat the stop as successful. The
+worker reports `ACP_CLEANUP_UNCONFIRMED`, preserves the checkout, and marks
+the run for attention. The worker service then exits so Compose or Quadlet can
+replace its container with a fresh PID namespace. Container replacement also
+terminates processes left in that container, including detached sessions.
 
 The container shares its filesystem and `/proc` mount. Keep PostgreSQL and
 GitLab credentials in the trusted worker environment or worker-only files;

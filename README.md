@@ -143,12 +143,17 @@ worktree suite. The PostgreSQL pending-branch suite covers recovery after an
 accepted push and cancellation before draft creation, but it does not kill a
 child worker process at the external-write boundary.
 
+The trusted worker parent needs `CAP_KILL` to signal the ACP process group
+across the UID boundary; `setpriv` gives ACP no capabilities. Process-group
+cleanup cannot reach ACP children that detach into another session, so
+`ACP_CLEANUP_UNCONFIRMED` requires replacing the worker container. See
+[worker prerequisites and trust boundaries](docs/operations/worker-boundaries.md).
+
 These automated and mocked tests do not prove Linux user separation, filesystem
 access controls, process-group behavior, or container isolation. Those checks
 require a supported Linux host with the documented worker prerequisites and an
 isolated Fedora worker environment; report them separately from automated
 mock coverage.
-See [worker prerequisites and trust boundaries](docs/operations/worker-boundaries.md).
 
 ## V1 foundation handoff
 

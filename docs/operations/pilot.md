@@ -315,7 +315,7 @@ secrets necessary for its probes:
 ```bash
 podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 --pid=private \
   --read-only --tmpfs /var/lib/autoworker:rw,exec,nosuid,nodev,mode=0755 \
-  --cap-drop=ALL --cap-add=SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER \
+  --cap-drop=ALL --cap-add=SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER,KILL \
   --security-opt no-new-privileges \
   --network autoworker-egress --network autoworker-private \
   --entrypoint /usr/local/bin/autoworker --secret autoworker-worker-db,mode=0400 \

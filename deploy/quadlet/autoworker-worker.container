@@ -11,7 +11,7 @@ User=0:0
 PodmanArgs=--pid=private
 ReadOnly=true
 DropCapability=all
-AddCapability=SETUID SETGID SETPCAP CHOWN DAC_OVERRIDE FOWNER
+AddCapability=SETUID SETGID SETPCAP CHOWN DAC_OVERRIDE FOWNER KILL
 NoNewPrivileges=true
 Network=autoworker-egress.network
 Network=autoworker-private.network
