@@ -16,8 +16,9 @@ can run with the worker image's tooling, if the pilot requires a check.
 3. Choose exactly one launcher. Start with [Podman Compose](#compose); use
    [Quadlet](#quadlet) as the alternate. Never run both against the same state.
 4. Wait for [dispatcher readiness and worker registration](#readiness-and-startup-ownership).
-   `/readyz` can be healthy before configuration is active; webhook requests
-   still receive `NO_ACTIVE_REVISION` until activation.
+   Launcher dependency ordering does not replace the services' database and
+   schema retry loops. `/readyz` can be healthy before configuration is active;
+   webhook requests still receive `NO_ACTIVE_REVISION` until activation.
 5. Import and activate a reviewed, committed configuration revision using the
    [compare-and-set activation procedure](#activate-a-reviewed-config-revision).
 6. Only then [connect GitLab webhooks](#connect-gitlab).
@@ -82,9 +83,14 @@ podman secret create autoworker-worker-db "$state/.initial-worker-password"
 ```
 
 Both launchers and the operator commands mount these secrets under their
-original names in `/run/secrets/`. PostgreSQL initializes two non-superuser
-logins from those secrets on its first start. Dispatcher owns schema setup and maintenance; worker has
-separate queue and runtime grants and cannot change the active revision.
+original names in `/run/secrets/`. PostgreSQL initializes the non-superuser
+`autoworker_dispatcher` and `autoworker_worker` logins from those secrets on its
+first start. The dispatcher role owns runtime and pg-boss schema setup and
+migrations. It grants the worker only the required runtime table/column access
+and pg-boss table, sequence, and function access; the worker cannot create
+schemas or change the active revision. Its `UPDATE(singleton)` grant on the
+active-revision table is only for PostgreSQL row locking, not the revision
+column.
 Replacing secret files alone does not rotate passwords stored by PostgreSQL.
 Coordinate role password rotation in PostgreSQL with replacing the relevant
 Podman secret and recreating containers. On an existing cluster, provision
@@ -172,9 +178,11 @@ lingering if your host policy permits it. The shipped units start on demand.
 ### Readiness and startup ownership
 
 Dispatcher retries the database connection, applies runtime migrations
-001–006 and pg-boss migrations, configures the event/dead-letter/run queues and
-grants worker access, including access to the pending bot-branch ownership
-table. Migration 005 retains branch identity independently of job and
+001–006 under the runtime migration lock, starts pg-boss as its migration owner,
+configures the event/dead-letter/run queues, and grants worker access,
+including access to the pending bot-branch ownership table. These grants are
+established before the dispatcher starts event consumers or binds HTTP.
+Migration 005 retains branch identity independently of job and
 publication history. It backfills only unique, confirmed implementation pushes
 with a known target, no linked review, and no unresolved dispatch. It does not
 infer ownership from branch names or timestamps. A recorded push in an intent
@@ -183,8 +191,10 @@ is settled. It reconciles pending inbox deliveries and registers
 both event consumers before binding HTTP. `GET /readyz` on `127.0.0.1:8080`
 probes the runtime migrations and queue configuration. Readiness can be
 healthy before first config activation; webhook POSTs then return
-`NO_ACTIVE_REVISION`. The worker waits for the runtime schema, queue policies,
-and grants; it starts pg-boss with migrations and supervision disabled.
+`NO_ACTIVE_REVISION`. The worker retries until the runtime migrations and
+required queue policies are visible, then starts pg-boss with migrations and
+supervision disabled. Worker readiness does not independently test every
+database grant; the dispatcher creates the worker grants during its startup.
 
 Migration 006 stores the verified target branch and confirmed head on each
 linked review. Existing links remain with both evidence fields null; migration
@@ -206,11 +216,14 @@ branches, reviews, and submitted writes before resuming the old version. Do not
 roll back by dropping the new columns in place; their confirmed values may be
 the only durable evidence of a published branch head.
 
-The worker locks and binds its runtime volume, sweeps abandoned runs, cleans
-settled worktrees, and only then registers the run consumer. Worker health
-requires a registered worker and readable runtime queues. This confirms worker
-registration and queue health, not ACP launch, model access, or successful
-model execution. ACP launch and model use are separate from routine health;
+At startup the worker locks and binds its runtime volume, performs a safe
+worktree cleanup pass for terminal or orphaned jobs, then reconciles settled
+queue runs through the final cursor and performs cleanup again before
+registering the run consumer. Periodic maintenance also reconciles every page
+before cleaning settled worktrees. Worker health requires a registered worker
+and readable runtime queues. This confirms worker registration and queue
+health, not ACP launch, model access, or successful model execution. ACP launch
+and model use are separate from routine health;
 the scratch-only `doctor` diagnostic below can check an isolated ACP handshake,
 but cannot prove that the model service accepts generation requests.
 
@@ -281,19 +294,42 @@ live approval before starting and before every write.
 ## Diagnose jobs and recover
 
 Use `aw_admin jobs list --output json` and `jobs get <id>` through the same
-wrapper. List returns up to 50 jobs; pass the returned `nextCursor` as
-`--before`. `jobs wait <id> --timeout <seconds>` returns status 3 if unfinished
-at the deadline and does not request cancellation. `jobs cancel <id>` records
-a cancellation request for that job only. An unclaimed waiting job becomes
-terminal immediately; a claimed or running job remains `cancel_requested`
-until runner shutdown and publication reconciliation are known. Compare the
-first cause and `cancelRequestedAt` with `runnerStartedAt` and
-`runnerStoppedAt` with `completedSteps`, `checkResult` and the separate
-publication object. Inspect the pushed and observed SHAs, MR URL/IID, reply
-note ID, and any `dispatching` value before drawing conclusions about writes.
+wrapper. List returns up to 50 job records without publication details; pass
+its `nextCursor` as `--before`. `jobs get` returns `{ job, publication }` from
+one repeatable-read snapshot; `publication` is null before an intent exists.
+Inspect `job.state`, `reasonCode`,
+`cancelRequestedAt`, `runnerStartedAt`, `runnerStoppedAt`, `completedSteps`,
+and `checkResult` (`passed`, `failed`, or `not_run`) separately from the
+publication fields `branch`, `target`, `expectedSha`, `candidateSha`,
+`pushedSha`, `reviewIid`, `reviewHeadSha`, `replyNoteId`, `dispatching`, and
+`outcome`. `dispatching` is `push`, `draft`, `reply`, or null; `outcome` is
+`intent`, `confirmed`, `ambiguous`, `conflict`, or `abandoned`. A null
+`dispatching` means no effect is currently armed, not that no external write
+occurred; a non-null value is a fence, not a cleanup instruction.
+
+`jobs wait <id> --timeout <seconds>` accepts whole seconds from 0 through
+86400, returns status 3 if unfinished at the deadline, and does not request
+cancellation. `jobs cancel <id>` records cancellation for that job only. An
+unclaimed waiting job becomes terminal immediately; a claimed or running job
+remains `cancel_requested` until runner shutdown and publication reconciliation
+are known. The first cancellation cause and request time are retained.
 Approval withdrawal revokes a generation; an incompatible binding change
 cancels jobs affected by that binding. Re-approval creates a distinct
 generation and does not resume a cancelled attempt.
+
+Before any write, a withdrawal is reported with the first applicable reason
+`APPROVAL_LABEL_REMOVED`, `WORK_ITEM_CLOSED`, or `APPROVAL_NOT_LIVE`; a manual
+CLI request records `MANUAL_CANCEL`. The job becomes `cancelled` after a
+confirmed runner stop (or can remain `cancel_requested` while stopping). A
+denied final guard starts no new write.
+
+If a push was confirmed before cancellation but draft creation was not, the old
+job remains cancelled with its original cancellation reason. `jobs get` shows
+the confirmed `publication.pushedSha`, no `publication.reviewIid`, and no
+armed `publication.dispatching`, with `publication.outcome` set to
+`confirmed`; do not infer that the push failed or resume that cancelled job.
+A newly authorized implementation may adopt the retained branch only through
+the verification and ownership checks below.
 
 For definitive provider rejections, use the reason code to guide correction:
 
@@ -304,12 +340,14 @@ For definitive provider rejections, use the reason code to guide correction:
 - `PROVIDER_VALIDATION_REJECTED`: check the configured branch, title, note
   content, and other operation inputs.
 
-These outcomes clear only the matching rejected effect marker. A confirmed
-push remains recorded; a later rejected draft or follow-up reply needs
-attention rather than being reported as a complete publication. Unknown
-responses remain ambiguous and keep the repository fenced. Never clear an
-unresolved marker without checking the authoritative GitLab branch, MR, or
-reply state and using an authorized administrative repair.
+These codes describe definitive GitLab API rejections of draft or reply
+creation, not a generic Git transport failure. They clear only the matching
+rejected effect marker. A confirmed push remains recorded; a rejected draft or
+follow-up reply after that push needs attention rather than being reported as a
+complete publication. Unknown responses remain ambiguous and keep the
+repository fenced. Never clear an unresolved marker without checking the
+authoritative GitLab branch, MR, or reply state and using an authorized
+administrative repair.
 
 | Durable evidence or reason | Next action | Operator reason |
 | --- | --- | --- |
@@ -318,8 +356,14 @@ reply state and using an authorized administrative repair.
 | `PUSH_NOT_CONFIRMED`; the armed push has no provable candidate at the remote | Inspect the exact bot branch and expected/candidate SHAs. Keep the repository fenced until the submitted request is reconciled. | A successful read did not prove whether the push took effect. |
 | `PUBLICATION_RESULT_UNKNOWN`; an armed draft or reply was not found | Search the authoritative MR or discussion, including the deterministic reply marker, then use an authorized repair if unresolved. | A missing result is not proof that the submitted request was rejected. |
 | `PUBLICATION_READ_UNAVAILABLE`; provider observation failed | Restore read access and retry reconciliation without clearing the marker or issuing a write. | GitLab state could not be observed, which differs from a successful read showing no matching effect. |
-| `REMOTE_BRANCH_CHANGED`; worker-owned pre-push evidence proves the expected ref was rejected | Preserve the remote commit and inspect who changed the branch; do not reset or force-push. | The push did not update the remote, and branch ownership changed. |
+| `REMOTE_BRANCH_CHANGED`; the observed branch/review head differs from its confirmed SHA, or worker-owned pre-push evidence proves the expected ref was rejected | Preserve the remote commit and inspect who changed the branch; do not reset or force-push. | The exact expected head is no longer current, or the Git hook proved the push did not update the remote. |
+| `DRAFT_HEAD_CHANGED`; a draft MR was observed at a head other than the confirmed push | Inspect `reviewIid` and `reviewHeadSha`; leave the review unlinked and do not repeat draft creation. | The MR exists, but its head did not match the confirmed push SHA. |
 | Matching MR or reply marker found after a lost response | Confirm the observed IID/head or note ID in `jobs get`; do not repeat the write. | Read-only observation is durable confirmation of the already submitted effect. |
+| `APPROVAL_LABEL_REMOVED`, `WORK_ITEM_CLOSED`, or `APPROVAL_NOT_LIVE` before a write | Confirm the live item and cancellation fields; start new work only after a new approval generation. | Withdrawal revokes the old generation; re-approval never resumes its job. |
+| `BINDING_CHANGED` | Review the active and accepted binding revisions; re-approve only after the binding is compatible. | A disabled, repointed, or otherwise incompatible binding cancels the affected generation. |
+| `PENDING_BRANCH_TARGET_CHANGED` or `REMOTE_BRANCH_CHANGED` | Compare the stored target/head with the authoritative repository and branch; preserve any human commit. | Pending-branch adoption requires the same default target and exact confirmed SHA. |
+| `LINKED_BRANCH_UNVERIFIED` | Prove historical Autoworker target and head from independent records or leave the review blocked. | A legacy link has no stored branch evidence; today's HEAD cannot establish its history. |
+| `RUNNER_STOP_UNCONFIRMED` | Replace the worker container, then inspect the retained checkout and job evidence. | The runner stop was not confirmed; the job has no reliable `runnerStoppedAt` and cleanup is not safe in the old container. |
 
 ### Recover a confirmed branch without a draft MR
 
@@ -333,8 +377,11 @@ default target.
 
 The original publication is incomplete until its required draft is confirmed.
 Settled reconciliation may observe and persist the push, but never creates the
-draft or any other missing effect; it reports `PUBLICATION_INCOMPLETE`. A
-candidate with no confirmed push is reported as `PUBLICATION_NOT_DISPATCHED`.
+draft or any other missing effect. A non-cancelled settled job reports
+`PUBLICATION_INCOMPLETE`; a candidate with no confirmed push reports
+`PUBLICATION_NOT_DISPATCHED`. If cancellation already won, the job instead
+remains `cancelled` with its first cancellation reason while the publication
+object preserves the confirmed push and missing review evidence.
 
 - `PENDING_BRANCH_MISSING` means the recorded bot branch is absent. Do not
   recreate it from a name or old checkout.
@@ -351,14 +398,17 @@ candidate with no confirmed push is reported as `PUBLICATION_NOT_DISPATCHED`.
   unsettled, including an intent with no armed dispatch or an ambiguous write.
   Reconcile its authoritative remote effect before allowing any new job to
   adopt or write to that repository.
-- `REVIEW_ALREADY_EXISTS` means an open review already uses the bot source
-  branch, regardless of target or author. `REVIEW_BRANCH_CONFLICT` means
-  multiple distinct local reviews use it; both block new push/draft dispatch.
+- `REVIEW_ALREADY_EXISTS` means branch discovery found an open review on the
+  bot source branch, regardless of target or author, or returned a conflicting
+  branch result. The publication path records this reason for either case;
+  `REVIEW_BRANCH_CONFLICT` is a provider-level error, not a separate persisted
+  job reason.
 - `LINKED_BRANCH_UNVERIFIED` means a legacy linked review has no stored
-  confirmed target/head. `WORK_LINK_CONFLICT` means the linked owner or
-  expected previous head did not match. Do not fill missing evidence from
-  today's remote HEAD. Independently prove the historical bot push and target,
-  or leave it blocked and use a newly approved work item.
+  confirmed target/head. `WORK_LINK_CONFLICT` means the durable linked identity
+  or target does not match. `REMOTE_BRANCH_CHANGED` means the current remote or
+  review head differs from the exact confirmed SHA. Do not fill missing
+  evidence from today's remote HEAD. Independently prove the historical bot
+  push and target, or leave it blocked and use a newly approved work item.
 
 For these outcomes, inspect `jobs get <id>`, the durable publication and
 completed-step details, and the authoritative GitLab branch/MR. A linked

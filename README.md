@@ -1,31 +1,48 @@
 # autoworker
 
-## V1 architecture (planned)
+## V1 architecture (implemented; deployment validation pending)
 
 ```mermaid
 flowchart LR
-    GL["GitLab"] -->|Webhook| D["Dispatcher"]
-    D --> Q["Job queue (pg-boss)"]
-    Q -->|Owned attempt| W["Worker admission"]
-    W -->|Retry, complete, or dead-letter| Q
-    W -->|Pinned job configuration| S["Verified branch selection"]
-    S <-->|Linked and pending evidence| DB["Runtime database"]
-    S -->|Branch and context| P["Run preparation"]
-    P -->|One durable intent| DB
-    DB -->|Saved or new intent| R["Publication recovery"]
-    R <-->|Publication evidence| DB
-    R -->|Read-only armed-effect observation| GL
-    R -->|Unarmed next effect| G["Final write guard"]
-    G <-->|Attempt, cancellation, binding, approval| DB
-    G -->|Push, draft MR, or reply| GL
-    W -->|Terminal settlement| DB
-    P -->|ACP| A["OpenCode"]
+    GL["GitLab"] -->|"signed or secret-authenticated webhook"| IN["Dispatcher ingress"]
+    IN -->|"authenticate, deduplicate, persist delivery + event job atomically"| DB[("PostgreSQL: inbox, queues, approvals, jobs, publication")]
+    IN -->|"authenticated withdrawal in the ingress transaction"| DB
+    DB -->|"event queue"| EVT["Dispatcher: normalize, route, check live approval"]
+    EVT -->|"approval generation + run job transactionally"| DB
+    EVT -->|"read-only approval and comment lookup"| API["GitLab provider boundary<br/>REST + Git HTTPS"]
+    API -->|"current provider state"| EVT
+    DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
+    W -->|"ACP stdio; no PAT or database secrets"| ACP["OpenCode ACP child"]
+    ACP -->|"worktree result"| W
+    W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
+    CHECK -->|"candidate and passed / failed / not_run"| W
+    W -->|"save one publication intent before writes"| DB
+    DB -->|"intent and cancellation state"| W
+    W -->|"final guard; non-forced push, draft MR, or thread reply"| API
+    CANCEL["jobs cancel"] --> DB
+    DB -->|"poll cancellation; deny new writes after withdrawal"| W
+    W -->|"startup / periodic settled recovery"| REC["Worker reconciliation"]
+    REC -->|"read-only observation of an armed effect"| API
+    API -->|"observed effect or unavailable / unknown"| REC
+    REC -->|"record evidence; keep uncertainty fenced"| DB
 ```
 
-OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review. A saved publication resumes before preparation; otherwise one owned attempt either settles without publication or records one durable intent before any external write.
-Publication effects are ordered push, draft, then reply. The final guard
-revalidates cancellation, binding, approval, and queue ownership before each
-new write; settled recovery only observes an armed effect and records evidence.
+The implemented path authenticates GitLab webhooks, records deliveries and event
+jobs transactionally, routes and checks approval, then queues work for the
+worker. The worker owns Git and publication; OpenCode runs in a job-specific
+worktree without the GitLab PAT or database credentials. Publication effects
+are ordered push, draft, then reply. Each new write passes a final guard for
+cancellation, binding, approval, and queue ownership. A submitted request may
+still reach GitLab after cancellation; settled recovery only observes an
+already-armed effect and records evidence. Autoworker creates draft merge
+requests for human review and never merges them.
+
+The provider contracts are provider-neutral, but GitLab is the only production
+adapter in V1. GitHub and Azure DevOps adapters remain future V2 work in the
+[draft V2 plan](docs/plans/2026-12-10-autoworker-v2-draft.md). Automated tests
+exercise fakes and controlled responses; they do not establish that the
+documented Podman host, UID mappings, filesystem isolation, provider
+permissions, or live model execution have been verified.
 
 A fresh implementation with no changes finishes without a publication intent or empty draft. A verified pending branch with no new changes still checks its confirmed head and may be adopted for draft creation only after that check passes or is explicitly `not_run`.
 
@@ -130,6 +147,10 @@ tree just to start an issue-only pilot.
 
 Attach a project-specific check as `action.check` (an argv array) when the
 pilot requires one. If no check is configured, the job reports `not_run`.
+`approval.waitSeconds` accepts a non-negative integer, defaults to `30` when
+omitted, and accepts `0` for immediate eligibility; zero skips only the delay,
+not the live approval checks. Changing the delay affects new jobs, not retries
+or already accepted jobs.
 
 The dispatcher and worker images use Node.js 26 and install `autoworker`.
 To develop locally with Node.js 26 and Git,
@@ -138,17 +159,30 @@ test TypeScript (`src/**/*.ts` and `tests/**/*.ts`) using `tsconfig.json`.
 `npm run build` compiles production TypeScript with `tsconfig.build.json` and
 rejects type errors; tests are excluded from production output. It copies the
 runtime schemas and database migrations only after compilation succeeds.
-Run the automated test suite with `npm test`. Launch the CLI from the
-application checkout with `npm run --silent autoworker -- <command>`. The
-authoring commands can run without a database or credentials:
+`npm test` runs `vitest run`; the `autoworker` npm script runs the built
+`dist/src/cli/main.js`, so run `npm run build` first in a fresh checkout. Then
+launch the CLI from the application checkout with
+`npm run --silent autoworker -- <command>`. The authoring commands can run
+without a database or credentials:
 
 ```text
 autoworker config validate --config examples/config --output json --non-interactive
 autoworker workflow simulate --config examples/config --binding pilot-implement --event examples/events/gitlab-issue-opened.json --output json
 ```
 
-Pass `--config <config-checkout>` to point those CLI commands at the separate
-configuration repository. `config validate` and `workflow simulate` read its
+The CLI accepts global `--config <directory>`, `--output json|text`,
+`--non-interactive`, and `--help` (also `-h`). `config validate` accepts
+`--revision`; `config diff` accepts `--revision` and `--base-revision`;
+`config apply` requires `--revision` and `--expect-revision`; `skills lock`
+accepts `--update`; `workflow simulate` requires `--binding` and `--event` and
+accepts `--revision`; `workflow export` requires a full `--revision` SHA and a
+workflow ID; `jobs list` accepts `--before`, `jobs get` and `jobs cancel`
+require a job ID, and `jobs wait` requires a job ID and whole-number
+`--timeout` from 0 through 86400 seconds. An expired wait exits with status 3
+without cancelling the job. `doctor` accepts `--revision`.
+
+Pass `--config <config-checkout>` to point configuration commands at the
+separate configuration repository. `config validate` and `workflow simulate` read its
 working tree unless given `--revision <ref>`. `config diff` compares the YAML
 in the working tree with `HEAD`; use `--revision <ref>` for a committed
 candidate and `--base-revision <ref|none>` for a different baseline. Review
@@ -160,7 +194,8 @@ source for the sanitized payload. The production router can select a different b
 `winner` reports the selected workflow's filters, target, action (including
 any check command), approval delay, and required and optional skills. An
 ignored event has `winner: null` and a reason code. Simulation performs no
-network, live approval, enqueue, or runner operations.
+network, live approval, enqueue, or runner operations; its `liveChecks` field
+is always `not_run`.
 
 Run `skills lock` from the application checkout with
 `--config <config-checkout>` to resolve new and changed remote skills.
@@ -187,30 +222,39 @@ For details on creating and rotating Podman secrets, see
 
 ## Tests
 
-Use `npm test` as the standard test-suite entry point, then run type checking
-separately:
+Run the full test suite, type check, and production build with both database
+environment variables explicitly unset:
 
 ```bash
-npm test
-npm run typecheck
+env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test
+env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run typecheck
+env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run build
 ```
 
 The unit/provider suites use sanitized payloads, the local fake provider, and
 controlled HTTP responses. They do not call a live GitLab instance, use real
-credentials, or make real model requests. The review integration suite is also
-database-independent.
+credentials, or make real model requests. The
+`tests/integration/review.test.ts` regression suite is also database-independent
+and remains active without a test database URL.
 
-The PostgreSQL integration suites use the real runtime migrations and
-transactions. At Vitest collection time they are skipped only when
-`AUTOWORKER_TEST_DATABASE_URL` is unset or empty; skipping does not attempt a
-database connection. A non-empty value opts those suites in. Malformed or
-whitespace values, unsupported protocols, unapproved database names, connection
-or authentication failures, and lost database identity or advisory locks fail
-the tests instead of skipping them. The direct database helper is stricter:
-calling it with an unset or empty explicit test URL throws, and it never falls
-back to `DATABASE_URL`.
+The six PostgreSQL-backed test files use the real runtime migrations and
+transactions: `tests/integration/ingress.test.ts`,
+`tests/integration/approval.test.ts`,
+`tests/integration/pending-branch-recovery.test.ts`,
+`tests/integration/publication-recovery.test.ts`,
+`tests/integration/linked-branch-evidence.test.ts`, and
+`tests/integration/work-link-migration.test.ts`. Their suites are skipped only
+when `AUTOWORKER_TEST_DATABASE_URL` is unset or empty; skipping does not attempt
+a database connection.
 
-To run all four PostgreSQL suites, provide the explicit URL of a disposable
+A non-empty `AUTOWORKER_TEST_DATABASE_URL` opts the six PostgreSQL-backed
+files in. Malformed or whitespace values, unsupported protocols, unapproved
+database names, connection or authentication failures, and lost database
+identity or advisory locks fail the tests instead of skipping them.
+`DATABASE_URL` is never a fallback. The direct database helper is stricter:
+calling it with an unset or empty explicit test URL throws.
+
+To run the PostgreSQL-backed suites, provide the explicit URL of a disposable
 database named `autoworker_test` or `autoworker_test_<suffix>`:
 
 ```bash
@@ -234,12 +278,12 @@ npm test
 npm test
 ```
 
-When no disposable database is available, run the full suite with the explicit
-URL unset. The four PostgreSQL files will skip at collection; this run is
-separate from a real database-backed result:
+When no disposable database is available, run the full suite with both URLs
+explicitly unset. The six PostgreSQL-backed files skip at collection; this run
+is separate from a real database-backed result:
 
 ```bash
-env -u AUTOWORKER_TEST_DATABASE_URL npm test
+env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test
 ```
 
 The fake ACP process tests rely on POSIX process-group signals. Run them on
@@ -317,17 +361,23 @@ container on restart and remount the same volume; a new empty volume cannot
 recover prepared writes. Use a direct PostgreSQL connection or session-affine
 pooling and leave connections available alongside the run and repository leases.
 
-Schedule `worker.reconcile(queue, cursor)` in the credentialed worker. Follow
-`nextCursor` until absent, even on pages with no repairs, then call
-`worker.cleanupWorktrees()`. The sweep skips live leases and queue claims
+At startup the worker acquires and binds its runtime volume, safely removes
+only terminal or orphan worktrees, reconciles settled runs through the final
+cursor, cleans worktrees again, and only then registers the run consumer.
+Schedule `worker.reconcile(queue, cursor)` in the credentialed worker and follow
+`nextCursor` until absent, even on pages with no repairs, before calling
+`worker.cleanupWorktrees()`. Reconciliation skips live leases and queue claims
 that can still be retried. It checks GitLab for effects left by expired or
-settled jobs without dispatching more writes. The dispatcher can sweep pending
+settled jobs without dispatching more writes. The dispatcher sweeps pending
 webhook events independently.
 
 A confirmed push without its required draft merge request is incomplete, not
 successful: active work may proceed to the draft only while still authorized;
-settled recovery reports `PUBLICATION_INCOMPLETE` and never writes. A settled
-candidate with no confirmed push reports `PUBLICATION_NOT_DISPATCHED`.
+settled recovery never writes. A non-cancelled settled job reports
+`PUBLICATION_INCOMPLETE`, while a settled candidate with no confirmed push
+reports `PUBLICATION_NOT_DISPATCHED`. If cancellation already won, the job
+remains cancelled with its first cancellation reason and the publication record
+shows the confirmed push without a review.
 `PUBLICATION_READ_UNAVAILABLE` means the provider could not be read;
 `PUSH_NOT_CONFIRMED` and `PUBLICATION_RESULT_UNKNOWN` mean a successful
 observation did not prove the armed effect. These distinct outcomes retain

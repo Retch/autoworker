@@ -23,10 +23,12 @@ Process-group cleanup is best-effort, not a process-tree guarantee: OpenCode
 can detach children into another session, beyond the process group's signals.
 If signaling or confirming the direct runner's exit fails, cleanup is
 unconfirmed; do not swallow `EPERM` or treat the stop as successful. The
-worker reports `ACP_CLEANUP_UNCONFIRMED`, preserves the checkout, and marks
-the run for attention. The worker service then exits so Compose or Quadlet can
-replace its container with a fresh PID namespace. Container replacement also
-terminates processes left in that container, including detached sessions.
+runner reports `ACP_CLEANUP_UNCONFIRMED`; the durable job uses
+`RUNNER_STOP_UNCONFIRMED`, leaves `runnerStoppedAt` unset, preserves the
+checkout, and requires attention. The worker service logs
+`WORKER_REPLACEMENT_REQUIRED` and exits so Compose or Quadlet can replace its
+container with a fresh PID namespace. Container replacement also terminates
+processes left in that container, including detached sessions.
 
 The container shares its filesystem and `/proc` mount. Keep PostgreSQL and
 GitLab credentials in the trusted worker environment or worker-only files;
@@ -162,11 +164,14 @@ pinned package are pending runtime verification.
 
 ## Worker attempt lifecycle and cleanup
 
-`worker.register()` first acquires and binds the persistent volume, then
-reconciles abandoned worktrees, runs publication recovery, and registers the
-queue consumer. Do not start a replacement against the same volume until the
-old worker container has exited; its private PID namespace must be gone before
-the replacement is allowed to clean files left by an unconfirmed runner.
+`worker.register()` first acquires and binds the persistent volume and performs
+a safe `cleanupWorktrees()` pass that removes only terminal or orphan job
+directories. The startup recovery callback then sweeps settled runs through
+the final cursor, observes armed publication effects, cleans worktrees again,
+and only then registers the queue consumer. Do not start a replacement against
+the same volume until the old worker container has exited; its private PID
+namespace must be gone before the replacement is allowed to clean files left
+by an unconfirmed runner.
 
 For each delivery, `runJob()` verifies the job/attempt identity and reads the
 job and publication in the active attempt transaction. A terminal job returns
@@ -224,9 +229,11 @@ push, missing draft for a confirmed push, then an outstanding marked reply.
 Settled reconciliation uses the same ordering only to determine completion; it
 never invokes a write callback. A candidate with no confirmed push is
 `PUBLICATION_NOT_DISPATCHED`; any confirmed push, draft, or reply with a
-required later effect remains `PUBLICATION_INCOMPLETE` and needs attention.
-Cancellation after a confirmed push and a known runner stop settles as
-cancelled without creating the draft.
+required later effect on a non-cancelled job remains
+`PUBLICATION_INCOMPLETE` and needs attention. If cancellation already won and
+the runner stop is known, the job settles as `cancelled` with its first
+cancellation reason while its publication record retains the confirmed effect
+and missing later effect. Cancellation does not create the draft.
 
 ## Source-branch review discovery
 
@@ -235,8 +242,9 @@ requests for the exact source branch in the configured target project. The
 lookup deliberately does not filter by target branch or author: any matching
 review means the bot branch is already in use and blocks a new write with
 `REVIEW_ALREADY_EXISTS`. If multiple distinct local reviews match, discovery
-returns `REVIEW_BRANCH_CONFLICT`, which is treated as the same write-blocking
-condition. Fork-originating and unrelated-project reviews are ignored.
+returns the provider-level `REVIEW_BRANCH_CONFLICT`; the publication path
+records `REVIEW_ALREADY_EXISTS` for that conflict. Fork-originating and
+unrelated-project reviews are ignored.
 
 An unlinked pending branch can adopt a review only when branch discovery is
 unique and the review author, target branch, project, branch, open state, and
