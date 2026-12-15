@@ -3,9 +3,9 @@ import type { ConfigRepository } from "../config/revisions.js";
 import {
   armEffect, clearEffect, finishJob, finishRejectedEffect, inAttempt, readPublication, recordEffect,
   findWorkLink, PendingBotBranchConflict, WorkLinkConflict, type Effect, type ObservedEffect,
-  type PublicationRecord, type TerminalState,
+  type PublicationRecord,
 } from "../db/publication.js";
-import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
+import type { AttemptRef, JobOutcome, JobRecord, RuntimeStore, RuntimeTransaction, TerminalState } from "../db/store.js";
 import {
   ProviderWriteRejected, ReviewBranchConflict, type DispatchWrite, type Review,
 } from "../providers/contracts.js";
@@ -17,7 +17,7 @@ import { RunControl, WriteDenied } from "./control.js";
 import { pushCandidate, remoteHead } from "./git.js";
 import { assertConfirmedReview, findUniqueOpenBotReview } from "./branch.js";
 
-export type PublicationResult = TerminalState | "retry";
+export type PublicationResult = JobOutcome;
 type FinalPublication = Exclude<PublicationRecord["outcome"], "intent">;
 
 class ArtifactUnavailable extends Error {

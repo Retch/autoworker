@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AttemptRef, JobRecord, JobState, RuntimeStore, RuntimeTransaction } from "./store.js";
+import type { AttemptRef, JobRecord, JobState, RuntimeStore, RuntimeTransaction, TerminalState } from "./store.js";
 import { providerId } from "./store.js";
 
 export type Effect = "push" | "draft" | "reply";
@@ -185,8 +185,6 @@ export async function findWorkLink(
   `, [repositoryKey, "branch" in subject ? subject.branch : null, "reviewIid" in subject ? subject.reviewIid : null]);
   return link ?? null;
 }
-
-export type TerminalState = Extract<JobState, "succeeded" | "failed" | "cancelled" | "needs_attention">;
 
 export async function inAttempt<T>(
   store: RuntimeStore, attempt: AttemptRef, action: (tx: RuntimeTransaction, job: JobRecord) => Promise<T>,

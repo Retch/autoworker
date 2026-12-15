@@ -7,6 +7,7 @@ flowchart LR
     GL["GitLab"] -->|Webhook| D["Dispatcher"]
     D --> Q["Job queue (pg-boss)"]
     Q -->|Owned attempt| W["Worker admission"]
+    W -->|Retry, complete, or dead-letter| Q
     W -->|Pinned job configuration| S["Verified branch selection"]
     S <-->|Linked and pending evidence| DB["Runtime database"]
     S -->|Branch and context| P["Run preparation"]

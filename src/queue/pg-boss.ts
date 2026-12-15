@@ -1,7 +1,7 @@
 import type { JobResult, PgBoss, QueueOptions } from "pg-boss";
 import { DEFAULT_LIMITS, type PilotLimits } from "../config/schema.js";
 import {
-  wrapBossTransaction, type AttemptRef, type InboxDelivery, type RuntimeStore, type RuntimeTransaction,
+  wrapBossTransaction, type AttemptRef, type InboxDelivery, type JobOutcome, type RuntimeStore, type RuntimeTransaction,
   type SettledPublicationHandler,
 } from "../db/store.js";
 
@@ -39,8 +39,22 @@ export interface RunAttempt {
   ownership: AttemptRef;
 }
 
-/** Successful terminal outcomes can return void. Throw or return "retry" for a transient failure. */
-export type RunHandler = (jobId: string, attempt: RunAttempt) => Promise<void | "retry" | "terminal_failure">;
+/** Return the durable application outcome; this queue owns its mapping to pg-boss results. */
+export type RunHandler = (jobId: string, attempt: RunAttempt) => Promise<JobOutcome>;
+
+export function runOutcomeToQueueResult(jobId: string, outcome: JobOutcome | undefined): JobResult {
+  switch (outcome) {
+    case "retry":
+      return { id: jobId, status: "failed" };
+    case "failed":
+    case "needs_attention":
+      return { id: jobId, status: "deadletter" };
+    case "succeeded":
+    case "cancelled":
+    case undefined:
+      return { id: jobId, status: "completed" };
+  }
+}
 
 const retryOptions = {
   retryLimit: 3,
@@ -215,10 +229,11 @@ export class RuntimeQueue {
         perJobResults: true,
       } as const;
       return await this.boss.work<RunPayload, void, typeof options>(RUN_QUEUE, options, async ([job]): Promise<JobResult[]> => {
+        let outcome: JobOutcome | undefined;
         try {
           if (job.id !== job.data.jobId) throw new Error("The run queue job does not match the runtime job.");
           const run = await store.getJob(job.id);
-          if (!run || run.terminalAt) return [{ id: job.id, status: "completed" }];
+          if (!run || run.terminalAt) return [runOutcomeToQueueResult(job.id, undefined)];
           const lease = await store.withRunLease(job.id, async session => {
             const signal = AbortSignal.any([job.signal, session.signal]);
             let startedToken: string | null = null;
@@ -259,12 +274,12 @@ export class RuntimeQueue {
               queueJobId: job.id, retryCount: job.retryCount, retryLimit: job.retryLimit, signal, ownership,
             });
           }, run.repositoryKey);
-          if (lease.acquired && lease.value === "terminal_failure") return [{ id: job.id, status: "deadletter" }];
-          if (lease.acquired && lease.value !== "retry") return [{ id: job.id, status: "completed" }];
+          outcome = lease.acquired ? lease.value : "retry";
         } catch {
           // Neither output nor error messages from the trusted runner go into pg-boss.
+          outcome = "retry";
         }
-        return [{ id: job.id, status: "failed" }];
+        return [runOutcomeToQueueResult(job.id, outcome)];
       });
     } catch (error) {
       this.registeringRun = false;

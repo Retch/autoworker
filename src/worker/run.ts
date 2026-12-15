@@ -3,9 +3,9 @@ import { resolveConfig, type ResolvedBinding, type ResolvedConfig } from "../con
 import type { ConfigRepository, ConfigSnapshot } from "../config/revisions.js";
 import {
   finishJob, inAttempt,
-  insertPublication, PendingBotBranchConflict, readPublication, type PublicationRecord, type TerminalState,
+  insertPublication, PendingBotBranchConflict, readPublication, type PublicationRecord,
 } from "../db/publication.js";
-import type { AttemptRef, JobRecord, RuntimeStore } from "../db/store.js";
+import type { AttemptRef, JobRecord, RuntimeStore, TerminalState } from "../db/store.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { RunHandler, RuntimeQueue } from "../queue/pg-boss.js";
 import { assertRunnerAvailable, RunnerError } from "../runner/process.js";
@@ -91,9 +91,7 @@ export class RunWorker {
 
   private readonly handle: RunHandler = async (id, attempt) => {
     try {
-      const outcome = await this.runJob(id, attempt.ownership, attempt.retryCount < attempt.retryLimit);
-      if (outcome === "retry") return "retry";
-      if (outcome === "failed" || outcome === "needs_attention") return "terminal_failure";
+      return await this.runJob(id, attempt.ownership, attempt.retryCount < attempt.retryLimit);
     } finally {
       try {
         assertRunnerAvailable();

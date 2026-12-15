@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RuntimeTransaction } from "../../src/db/store.js";
-import { RUN_QUEUE, RuntimeQueue } from "../../src/queue/pg-boss.js";
+import { RUN_QUEUE, RuntimeQueue, runOutcomeToQueueResult } from "../../src/queue/pg-boss.js";
 import { job } from "../support/fixtures.js";
 
 type CapturedHandler = (jobs: unknown[]) => Promise<unknown>;
@@ -35,6 +35,17 @@ function queueJob(id: string) {
 }
 
 describe("runtime queue consumer fences", () => {
+  it.each([
+    ["succeeded", "completed"],
+    ["cancelled", "completed"],
+    ["failed", "deadletter"],
+    ["needs_attention", "deadletter"],
+    ["retry", "failed"],
+    [undefined, "completed"],
+  ] as const)("maps application outcome %s to pg-boss status %s", (outcome, status) => {
+    expect(runOutcomeToQueueResult("run-id", outcome)).toEqual({ id: "run-id", status });
+  });
+
   it("does not revive a terminal application job when its queue job is delivered again", async () => {
     const queued = runtimeQueueWithCapturedHandler();
     const terminalJob = job({ state: "succeeded", terminalAt: new Date("2026-12-01T10:01:00Z") });
@@ -43,7 +54,7 @@ describe("runtime queue consumer fences", () => {
       withRunLease: vi.fn(),
       claimRun: vi.fn(),
     };
-    const handler = vi.fn(async () => undefined);
+    const handler = vi.fn(async () => "succeeded" as const);
 
     await queued.queue.registerRunConsumer(store as never, handler);
     await expect(queued.invoke(queueJob(terminalJob.id))).resolves.toEqual([
@@ -83,7 +94,7 @@ describe("runtime queue consumer fences", () => {
         }),
       })),
     };
-    const handle = vi.fn(async () => undefined);
+    const handle = vi.fn(async () => "succeeded" as const);
 
     await queued.queue.registerRunConsumer(store as never, handle);
     await expect(queued.invoke(queueJob(activeJob.id))).resolves.toEqual([

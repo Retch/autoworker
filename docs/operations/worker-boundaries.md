@@ -161,6 +161,13 @@ execution, a saved publication is resumed before worktree preparation; a job
 marked `publishing` without an intent settles as
 `PUBLICATION_INTENT_MISSING`.
 
+The run handler returns the durable application outcome to the queue adapter.
+The adapter alone maps `retry` to a retryable pg-boss failure, `succeeded` and
+`cancelled` to completion, and `failed` or `needs_attention` to terminal
+dead-letter settlement. A missing/stale queue claim or an unexpected handler
+exception remains retryable; queue status mapping does not change the durable
+application reason code.
+
 Without a saved intent, the worker checks authorization and runner availability,
 removes stale preparation artifacts for that job, and starts the cancellation
 and approval monitor. It selects one verified branch and loads context, then

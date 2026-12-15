@@ -96,6 +96,9 @@ export type JobState =
   | "waiting" | "running" | "publishing" | "succeeded"
   | "cancel_requested" | "cancelled" | "failed" | "needs_attention";
 
+export type TerminalState = Extract<JobState, "succeeded" | "cancelled" | "failed" | "needs_attention">;
+export type JobOutcome = TerminalState | "retry";
+
 type TerminalRunQueueState = "cancelled" | "completed" | "failed" | "missing";
 type RunLeaseResult<T> = { acquired: false } | { acquired: true; value: T };
 export type SettledPublicationHandler = (tx: RuntimeTransaction, job: JobRecord) => Promise<void>;
