@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import {
   botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication,
@@ -194,7 +194,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     const interrupted = await createJob({ state: "publishing", attempt: true, itemIid: 117 });
     const branch = botBranch(interrupted.job!);
     createdLinkBranches.push(branch);
-    const review = botReview(branch, interrupted.job!.workItemIid);
+    const review = botReview(branch, 17);
     await pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha,
@@ -227,7 +227,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     `, [interrupted.id]);
     expect(publication).toEqual({
       pushed_sha: shaA,
-      review_iid: review.ref.iid,
+      review_iid: String(review.ref.iid),
       review_url: review.url,
       review_head_sha: shaA,
       dispatching: null,
@@ -495,7 +495,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     expect(publication).toEqual({
       candidate_sha: shaA,
       pushed_sha: shaA,
-      review_iid: 116,
+      review_iid: "116",
       review_url: review.url,
       review_head_sha: shaA,
       dispatching: null,
@@ -721,7 +721,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     expect(publication).toEqual({
       candidate_sha: null,
       pushed_sha: shaA,
-      review_iid: 110,
+      review_iid: "110",
       review_url: reviewUrl,
       review_head_sha: shaA,
     });
@@ -731,7 +731,10 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       FROM autoworker.work_links WHERE repository_key = $1 AND bot_branch = $2
     `, [adopter.job!.repositoryKey, branch]));
     expect(link.rows[0]).toEqual({
-      bot_branch: branch, review_iid: 110, review_url: reviewUrl, work_item_iid: "110",
+      bot_branch: branch,
+      review_iid: "110",
+      review_url: reviewUrl,
+      work_item_iid: String(adopter.job!.workItemIid),
     });
     const { rows: [state] } = await pool.query(
       "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [adopter.id],
@@ -988,9 +991,9 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       INSERT INTO autoworker.work_links
         (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
          review_iid, review_url, implementation_binding_id)
-      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', 114,
+      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', $3,
         17, 'https://gitlab.example.com/project/-/merge_requests/17', 'implement')
-    `, [followUp.job!.repositoryKey, branch]);
+    `, [followUp.job!.repositoryKey, branch, followUp.job!.workItemIid]);
     await pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha, dispatching)

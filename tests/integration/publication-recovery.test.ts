@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import type { IsolatedTestDatabase } from "../support/database.js";
 import { describeDatabase, openIsolatedTestDatabase } from "../support/database.js";
 import type { RuntimeTransaction } from "../../src/db/store.js";
@@ -15,12 +15,15 @@ describeDatabase("PostgreSQL publication rejection recovery", () => {
 
   afterAll(async () => {
     if (!database) return;
-    await database.cleanup(async pool => {
-      if (createdJobs.length) {
-        await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
-      }
-    });
-    await database.close();
+    try {
+      await database.cleanup(async pool => {
+        if (createdJobs.length) {
+          await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
+        }
+      });
+    } finally {
+      await database.close();
+    }
   });
 
   async function insertJob(repositoryKey: string, publication: {
@@ -42,11 +45,26 @@ describeDatabase("PostgreSQL publication rejection recovery", () => {
     await database.pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha, reply_marker, dispatching, outcome)
-      VALUES ($1, 'autoworker/test', 'main', $2, $3, 'reply:test', $4, $5)
+      VALUES ($1, 'autoworker/test', 'main', $2, $3, $6, $4, $5)
     `, [id, "b".repeat(40), publication.pushedSha ?? null,
-      publication.dispatching, publication.outcome ?? "intent"]);
+      publication.dispatching, publication.outcome ?? "intent", `reply:${id}`]);
     return { id, attemptId };
   }
+
+  it("keeps reply markers independent for concurrently retained jobs", async () => {
+    const first = await insertJob(`reply-marker-${randomUUID()}`, { dispatching: "reply" });
+    const second = await insertJob(`reply-marker-${randomUUID()}`, { dispatching: "reply" });
+
+    const { rows } = await database.pool.query<{ reply_marker: string }>(`
+      SELECT reply_marker FROM autoworker.publications
+      WHERE job_id = ANY($1::uuid[])
+    `, [[first.id, second.id]]);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map(row => row.reply_marker))).toEqual(new Set([
+      `reply:${first.id}`,
+      `reply:${second.id}`,
+    ]));
+  });
 
   function attemptFor(jobId: string, attemptId: string) {
     const transaction = <T>(action: (tx: RuntimeTransaction) => Promise<T>) => database.transaction(action);

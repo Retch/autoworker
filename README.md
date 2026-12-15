@@ -151,6 +151,22 @@ per scenario, remove jobs and approval fences by those owned bindings, remove
 deliveries by their exact IDs, verify fixture rows are gone, and restore the
 previous active revision while holding the lock.
 
+For the database-backed repeatability check, keep the same disposable URL set
+and run the full suite twice without resetting the database:
+
+```bash
+npm test
+npm test
+```
+
+When no disposable database is available, run the full suite with the explicit
+URL unset. The four PostgreSQL files will skip at collection; this run is
+separate from a real database-backed result:
+
+```bash
+env -u AUTOWORKER_TEST_DATABASE_URL npm test
+```
+
 The fake ACP process tests rely on POSIX process-group signals. Run them on
 Linux (or another compatible POSIX host); they do not launch a real model.
 
