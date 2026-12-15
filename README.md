@@ -62,7 +62,12 @@ as `action.check` (an argv array), or the job records `not_run`.
 
 The dispatcher and worker images use Node.js 26 and install `autoworker`.
 To develop locally with Node.js 26 and Git,
-install dependencies with `npm ci`, then use `npm run build` and
+install dependencies with `npm ci`. `npm run typecheck` checks application and
+test TypeScript (`src/**/*.ts` and `tests/**/*.ts`) using `tsconfig.json`.
+`npm run build` compiles production TypeScript with `tsconfig.build.json` and
+rejects type errors; tests are excluded from production output. It copies the
+runtime schemas and database migrations only after compilation succeeds.
+Run the automated test suite with `npm test`. Launch the CLI with
 `npm run --silent autoworker -- <command>`. The authoring commands can run
 without a database or credentials:
 

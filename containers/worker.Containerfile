@@ -3,11 +3,11 @@ RUN dnf -y install nodejs26-bin nodejs26-npm-bin git-core util-linux shadow-util
 
 FROM worker-base AS app
 WORKDIR /build
-COPY package.json package-lock.json tsconfig.json ./
+COPY package.json package-lock.json tsconfig.json tsconfig.build.json ./
 RUN npm ci
 COPY src ./src
 COPY schemas ./schemas
-RUN ./node_modules/.bin/tsc --noCheck --rootDir . --outDir /build/compiled
+RUN ./node_modules/.bin/tsc -p tsconfig.build.json --outDir /build/compiled
 
 FROM worker-base
 RUN groupadd --gid 12001 autoworker-acp \
