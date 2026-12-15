@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig, repositoryKey } from "../../src/config/resolve.js";
 import type { ResolvedBinding } from "../../src/config/resolve.js";
-import { botBranch } from "../../src/db/publication.js";
+import { botBranch, type PublicationRecord } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import type { ReviewThread } from "../../src/providers/contracts.js";
 import { JobBlocked, loadTaskContext } from "../../src/worker/context.js";
@@ -16,7 +16,7 @@ import {
 import { commentDigest } from "../../src/workflows/review.js";
 
 const publisherMock = vi.hoisted(() => ({
-  resume: vi.fn(async (..._args: unknown[]) => "succeeded" as const),
+  resume: vi.fn(async (..._args: unknown[]): Promise<"succeeded" | "retry"> => "succeeded"),
 }));
 
 vi.mock("../../src/worker/publish.js", () => ({
@@ -73,13 +73,20 @@ interface ScenarioOptions {
   linked?: boolean;
   closedBeforeContext?: boolean;
   cancelDuringRunner?: boolean;
+  abortDuringRunner?: boolean;
   runnerError?: RunnerError;
+  publication?: PublicationRecord | null;
+  initialState?: JobRecord["state"];
+  terminal?: boolean;
+  publisherOutcome?: "succeeded" | "retry";
+  publisherError?: Error;
 }
 
 async function runScenario(options: ScenarioOptions) {
   const isReviewAction = options.action === "follow_up" || options.action === "reply";
   const currentJob = job({
-    state: "running",
+    state: options.initialState ?? "running",
+    terminalAt: options.terminal ? new Date("2026-12-01T10:01:00Z") : null,
     attemptId: "00000000-0000-4000-8000-000000000002",
     bindingId: "feedback",
     approvalId: options.action === "follow_up" ? "00000000-0000-4000-8000-000000000013" : null,
@@ -108,13 +115,17 @@ async function runScenario(options: ScenarioOptions) {
     workItemIid: currentJob.workItemIid,
     reviewIid: botReviewRecord.ref.iid,
     implementationBindingId: "implement",
+    targetBranch: "main",
+    confirmedSha: sha,
   };
   const insertedIntent: unknown[][] = [];
   const sqlCalls: string[] = [];
   const tx = {
     executeSql: vi.fn(async (sql: string, values: unknown[] = []) => {
       sqlCalls.push(sql);
-      if (sql.includes("FROM autoworker.publications WHERE job_id = $1")) return { rows: [] };
+      if (sql.includes("FROM autoworker.publications WHERE job_id = $1")) {
+        return { rows: options.publication ? [options.publication] : [] };
+      }
       if (sql.includes("FROM autoworker.work_links")) return { rows: link ? [link] : [] };
       if (sql.includes("FROM autoworker.pending_bot_branches")) return { rows: [] };
       if (sql.includes("INSERT INTO autoworker.publications")) {
@@ -135,15 +146,17 @@ async function runScenario(options: ScenarioOptions) {
   } as unknown as RuntimeTransaction;
   const transaction = async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) => action(tx);
   const store = { getJob: vi.fn(async () => currentJob) };
+  const attemptController = new AbortController();
   const attempt = {
     jobId: currentJob.id,
     attemptId: currentJob.attemptId!,
-    signal: new AbortController().signal,
+    signal: attemptController.signal,
     transaction,
     settlementTransaction: transaction,
     assertQueueClaim: vi.fn(async () => undefined),
   };
   const provider = {
+    findOpenReviewByBranch: vi.fn(async () => options.review === undefined ? botReviewRecord : options.review),
     findOrReplyToThread: vi.fn(async () => ({ kind: "reply_not_found" as const })),
   };
   const worktree = { jobId: currentJob.id, path: "/worker/jobs/checkout", runtimePath: "/worker/jobs", baseSha: sha };
@@ -180,14 +193,20 @@ async function runScenario(options: ScenarioOptions) {
       monitorController.abort(new Error("approval withdrawn"));
       return { stopReason: "cancelled", output: "" } as never;
     }
+    if (options.abortDuringRunner) {
+      attemptController.abort(new Error("attempt lease lost"));
+      return { stopReason: "cancelled", output: "" } as never;
+    }
     return { stopReason: "end_turn", output: "A useful answer." } as never;
   });
   vi.mocked(commitChanges).mockResolvedValue(options.changedSha ?? null);
-  publisherMock.resume.mockResolvedValue("succeeded");
+  publisherMock.resume.mockResolvedValue(options.publisherOutcome ?? "succeeded");
+  if (options.publisherError) publisherMock.resume.mockRejectedValue(options.publisherError);
 
+  const configLoad = vi.fn(async () => ({}));
   const worker = new RunWorker({
     store: store as never,
-    config: { loadConfig: vi.fn(async () => ({})) } as never,
+    config: { loadConfig: configLoad } as never,
     providers: { get: () => provider } as never,
     runtimeDirectory: "/worker/runtime",
     readModelKey: vi.fn(async () => "model-key"),
@@ -195,17 +214,30 @@ async function runScenario(options: ScenarioOptions) {
   Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
   Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });
   vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue(undefined as never);
+  const monitorStop = vi.fn(async () => undefined);
   vi.spyOn(worker.control, "monitor").mockReturnValue({
-    signal: monitorController.signal,
-    stop: vi.fn(async () => undefined),
+    signal: AbortSignal.any([attemptController.signal, monitorController.signal]),
+    stop: monitorStop,
   } as never);
-  vi.spyOn(worker.control, "recordRunnerStarting").mockResolvedValue(undefined);
-  const recordRunnerStopped = vi.spyOn(worker.control, "recordRunnerStopped").mockResolvedValue(undefined);
+  vi.spyOn(worker.control, "recordRunnerStarting").mockImplementation(async () => {
+    currentJob.runnerStartedAt = new Date();
+    currentJob.runnerStoppedAt = null;
+  });
+  const recordRunnerStopped = vi.spyOn(worker.control, "recordRunnerStopped").mockImplementation(async () => {
+    currentJob.runnerStoppedAt = new Date();
+  });
 
-  const result = await worker.runJob(currentJob.id, attempt);
+  let result: JobRecord["state"] | "retry" | undefined;
+  let error: unknown;
+  try {
+    result = await worker.runJob(currentJob.id, attempt);
+  } catch (caught) {
+    if (!options.abortDuringRunner) throw caught;
+    error = caught;
+  }
   return {
     result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedReview, worktree,
-    recordRunnerStopped,
+    recordRunnerStopped, configLoad, monitorStop, error,
   };
 }
 
@@ -251,7 +283,6 @@ describe("review worker orchestration", () => {
   it("does not start a runner or publish when an open review has closed before context loading", async () => {
     const state = await runScenario({
       action: "follow_up",
-      review: { ...botReviewRecord, state: "closed" },
       closedBeforeContext: true,
     });
 
@@ -297,5 +328,72 @@ describe("review worker orchestration", () => {
     expect(state.worktrees.removeJob).toHaveBeenCalledOnce();
     expect(state.recordRunnerStopped).not.toHaveBeenCalled();
     expect(state.sqlCalls.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(false);
+  });
+
+  it("resumes a saved publication without starting ACP, checking out, or creating new intent", async () => {
+    const publication: PublicationRecord = {
+      branch, target: "main", expectedSha: sha, candidateSha, pushedSha: null,
+      reviewIid: null, reviewUrl: null, replyMarker: null, replyNoteId: null,
+      reviewHeadSha: null, dispatching: null, outcome: "intent",
+    };
+    const state = await runScenario({
+      action: "implement", publication, publisherOutcome: "retry",
+    });
+
+    expect(state.result).toBe("retry");
+    expect(publisherMock.resume).toHaveBeenCalledOnce();
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(state.sqlCalls.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(false);
+    expect(state.worktrees.removeJob).not.toHaveBeenCalled();
+  });
+
+  it("does not load configuration or call the publisher for a terminal job", async () => {
+    const state = await runScenario({ action: "implement", initialState: "succeeded", terminal: true });
+
+    expect(state.result).toBe("succeeded");
+    expect(state.configLoad).not.toHaveBeenCalled();
+    expect(publisherMock.resume).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("settles cancellation before loading configuration when no intent exists", async () => {
+    const state = await runScenario({ action: "implement", initialState: "cancel_requested" });
+
+    expect(state.result).toBe("cancelled");
+    expect(state.configLoad).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("marks publishing without an intent as needs_attention", async () => {
+    const state = await runScenario({ action: "implement", initialState: "publishing" });
+
+    expect(state.result).toBe("needs_attention");
+    expect(state.currentJob.reasonCode).toBe("PUBLICATION_INTENT_MISSING");
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(publisherMock.resume).not.toHaveBeenCalled();
+  });
+
+  it("propagates database failures while a durable publication intent exists", async () => {
+    const error = new Error("publication state unavailable");
+    const publication: PublicationRecord = {
+      branch, target: "main", expectedSha: sha, candidateSha, pushedSha: null,
+      reviewIid: null, reviewUrl: null, replyMarker: null, replyNoteId: null,
+      reviewHeadSha: null, dispatching: null, outcome: "intent",
+    };
+
+    await expect(runScenario({ action: "implement", publication, publisherError: error })).rejects.toBe(error);
+    expect(runAgent).not.toHaveBeenCalled();
+  });
+
+  it("preserves artifacts when the attempt is aborted and always stops its monitor", async () => {
+    const state = await runScenario({
+      action: "implement", linked: false, review: null, abortDuringRunner: true,
+    });
+
+    expect(state.error).toMatchObject({ message: "attempt lease lost" });
+    expect(state.worktrees.prepareWorktree).toHaveBeenCalledOnce();
+    expect(state.worktrees.removeJob).toHaveBeenCalledOnce();
+    expect(state.monitorStop).toHaveBeenCalledOnce();
   });
 });

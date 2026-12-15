@@ -144,6 +144,49 @@ pinned package are pending runtime verification.
   and worker check the current note author and body; edited notes do not grant
   consent. Replies use the original discussion when available.
 
+## Worker attempt lifecycle and cleanup
+
+`worker.register()` first acquires and binds the persistent volume, then
+reconciles abandoned worktrees, runs publication recovery, and registers the
+queue consumer. Do not start a replacement against the same volume until the
+old worker container has exited; its private PID namespace must be gone before
+the replacement is allowed to clean files left by an unconfirmed runner.
+
+For each delivery, `runJob()` verifies the job/attempt identity and reads the
+job and publication in the active attempt transaction. A terminal job returns
+without loading configuration or invoking the publisher. A cancelled job with
+no publication settles as cancelled. Otherwise the worker loads only the job's
+accepted configuration revision and resolves its pinned binding. In owned
+execution, a saved publication is resumed before worktree preparation; a job
+marked `publishing` without an intent settles as
+`PUBLICATION_INTENT_MISSING`.
+
+Without a saved intent, the worker checks authorization and runner availability,
+removes stale preparation artifacts for that job, and starts the cancellation
+and approval monitor. It selects one verified branch and loads context, then
+starts ACP only when the action needs an answer or code change. Coding work is
+committed and checked before it is eligible for publication. The worker records
+at most one publication intent transactionally, after preparation is complete,
+and only then resumes publication. Publication recovery owns errors after an
+intent exists: database, lease, or provider-read failures must not be
+reclassified as preparation failures or cause an external write to be replayed.
+
+The attempt wrapper applies typed preparation-error mapping and preserves
+abort, durable-intent, and `ACP_CLEANUP_UNCONFIRMED` precedence. It removes
+final artifacts only after a non-retry terminal outcome is durable, the same
+attempt still owns the job, and any started runner has a confirmed stop marker.
+An aborted attempt, retry, lost ownership, or uncertain runner stop leaves its
+artifacts in place. Unconfirmed cleanup requests worker replacement and does
+not mark the runner stopped.
+
+Periodically sweep all pages with `worker.reconcile(queue, cursor)` first, so
+settled queue rows and publication effects are reconciled under their leases.
+Then call `worker.cleanupWorktrees()`: it removes only terminal or orphaned job
+directories under the job lease. Active jobs and pending publication artifacts
+survive the sweep. After container replacement has terminated old processes,
+the new worker's startup sweep can safely remove files left by the old
+instance.
+
 ## Source-branch review discovery
 
 Before a new push or draft creation, the worker scans every page of open merge

@@ -6,15 +6,19 @@
 flowchart LR
     GL["GitLab"] -->|Webhook| D["Dispatcher"]
     D --> Q["Job queue (pg-boss)"]
-    Q --> S["Verified branch selection"]
+    Q -->|Owned attempt| W["Worker admission"]
+    W -->|Pinned job configuration| S["Verified branch selection"]
     S <-->|Linked and pending evidence| DB["Runtime database"]
-    S -->|Branch and context| W["Worker"]
-    W -->|ACP| A["OpenCode"]
-    W <-->|Publication evidence| DB
-    W -->|Draft MR| GL
+    S -->|Branch and context| P["Run preparation"]
+    P -->|One durable intent| DB
+    DB -->|Saved or new intent| R["Resume publication"]
+    R <-->|Publication evidence| DB
+    R -->|Push, draft MR, or reply| GL
+    W -->|Terminal settlement| DB
+    P -->|ACP| A["OpenCode"]
 ```
 
-OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review.
+OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review. A saved publication resumes before preparation; otherwise one owned attempt either settles without publication or records one durable intent before any external write.
 
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
 
