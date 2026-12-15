@@ -51,12 +51,28 @@ pinned package are pending runtime verification.
   Do not force-restore active Autoworker jobs through pg-boss administration.
 - Use `assertWriteAllowed` for admission and polling. Commit publication intent
   first, then use `guardedDispatch` for every push, draft creation, and reply.
-  Prepare remote refs, Git credentials, artifacts, and request data before
-  entering the callback. After the live approval read, recheck the relevant
-  note, review and branch, then commit the armed effect before the final
-  database fence. The callback starts `fetch` or spawns Git synchronously.
-  The queue and application row locks release before waiting for the remote
-  response; the repository session lease remains held.
+  A zero-second approval delay changes scheduling only; it never skips the
+  live check. Capture database `observedAt` before the provider read and do
+  that read outside a transaction. Run provider preflight only after local
+  authorization and, for approval-dependent writes, a positive live
+  observation. Recheck cancellation and the compatible active revision after
+  preflight.
+- Approval-dependent and independent writes converge on one final transaction.
+  It reruns `checkLocal`, including the expected revision when preflight was
+  used; a negative live observation is applied to its original generation in
+  that transaction and committed before `APPROVAL_REVOKED` is raised. Then
+  reassert the pg-boss claim and abort signal and invoke the prepared callback
+  immediately. The callback starts `fetch` or spawns Git synchronously. Do not
+  await its response promise inside the final transaction: the queue and
+  application row locks release before waiting for the remote response, while
+  the repository session lease remains held.
+- The final check narrows but cannot eliminate the race between authorization
+  and GitLab handling a submitted request. Once the callback is entered, a
+  cancellation or withdrawal cannot claim that request was prevented; observe
+  and record confirmed effects, and leave an unconfirmed response fenced for
+  reconciliation. Job reason codes are fixed diagnostic identifiers only:
+  never put note bodies, prompts, credentials, or provider response payloads
+  in them.
 - For a review fix, enqueue the matched comment binding as `NewJob.bindingId`
   and pass the live implementation generation as `NewJob.approvalId`. Use
   `approvalScope` and `findApproval` on the linked implementation binding

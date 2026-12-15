@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { PgBoss } from "pg-boss";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
 import { approvedIssue, normalizedEvent, revision, source } from "../support/fixtures.js";
 import { createEventHandler } from "../../src/workflows/events.js";
-import { resolveConfig } from "../../src/config/resolve.js";
+import { repositoryKey, resolveConfig } from "../../src/config/resolve.js";
 import { RunControl } from "../../src/worker/control.js";
 import type { AttemptRef } from "../../src/db/store.js";
 import { requestJobCancellation } from "../../src/db/cancellation.js";
@@ -501,5 +501,249 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     );
     expect(state.rows[0]).toMatchObject({ state: "cancel_requested", reasonCode: "APPROVAL_NOT_LIVE" });
     expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("rechecks cancellation after provider preflight and never enters the write callback", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const preflightStarted = Promise.withResolvers<void>();
+    const releasePreflight = Promise.withResolvers<void>();
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    const begin = vi.fn(async () => "submitted");
+    const dispatch = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
+      preflightStarted.resolve();
+      await releasePreflight.promise;
+    });
+    const pending = dispatch(begin);
+    await preflightStarted.promise;
+    await database.transaction(tx => requestJobCancellation(tx, run.id));
+    releasePreflight.resolve();
+
+    await expect(pending).rejects.toMatchObject({ code: "RUN_CANCELLED" });
+    expect(begin).not.toHaveBeenCalled();
+    const state = await database.pool.query<{ state: string; terminalAt: Date | null }>(
+      'SELECT state, terminal_at AS "terminalAt" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancel_requested", terminalAt: null });
+  });
+
+  it("rejects a compatible active-revision move made during preflight", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const nextRevision = "c".repeat(40);
+    const snapshots = new Map([
+      [revision, configSnapshot(run.bindingId, revision)],
+      [nextRevision, configSnapshot(run.bindingId, nextRevision, undefined, "changed")],
+    ]);
+    result.config.loadConfig = async requestedRevision => {
+      const snapshot = snapshots.get(requestedRevision);
+      if (!snapshot) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return snapshot;
+    };
+    const preflightStarted = Promise.withResolvers<void>();
+    const releasePreflight = Promise.withResolvers<void>();
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    const begin = vi.fn(async () => "submitted");
+    const pending = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
+      preflightStarted.resolve();
+      await releasePreflight.promise;
+    })(begin);
+    await preflightStarted.promise;
+    const changed = await database.store.compareAndSetActiveRevision(revision, nextRevision);
+    expect(changed).toBe(true);
+    releasePreflight.resolve();
+
+    await expect(pending).rejects.toMatchObject({ code: "ACTIVE_REVISION_MOVED" });
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it("does not enter the callback when the queue claim is lost during preflight", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    const preflightStarted = Promise.withResolvers<void>();
+    const releasePreflight = Promise.withResolvers<void>();
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {
+        await releasePreflight.promise;
+        throw new Error("queue claim lost");
+      },
+    };
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    const begin = vi.fn(async () => "submitted");
+    const pending = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
+      preflightStarted.resolve();
+      await releasePreflight.promise;
+    })(begin);
+    await preflightStarted.promise;
+    releasePreflight.resolve();
+
+    await expect(pending).rejects.toThrow("queue claim lost");
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it("does not let a delayed generation-one read revoke generation two", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const readStarted = Promise.withResolvers<void>();
+    const delayedRead = Promise.withResolvers<Awaited<ReturnType<FakeProvider["loadWorkItem"]>>>();
+    result.provider.loadWorkItem = async () => {
+      readStarted.resolve();
+      return delayedRead.promise;
+    };
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    const oldGenerationGuard = control.assertWriteAllowed({ ...attempt, effect: "repository" });
+    await readStarted.promise;
+
+    const withdrawal = {
+      ...result.event,
+      type: "work_item.updated" as const,
+      occurredAt: new Date(start.getTime() + 5_000).toISOString(),
+      workItem: { ...result.event.workItem, labels: [] },
+      changes: { labels: { previous: ["agent:ready"], current: [] } },
+      labelsAdded: [],
+      labelsRemoved: ["agent:ready"],
+    };
+    const implementation = resolveConfig(configSnapshot(result.bindingId, revision))
+      .bindings.get(result.bindingId);
+    if (!implementation) throw new Error("The implementation binding is missing.");
+    await database.transaction(tx => revokeFromAuthenticatedEvent(
+      tx, withdrawal, resolveConfig(configSnapshot(result.bindingId, revision)),
+    ));
+    result.provider.setIssueLabels(result.event.workItem.ref, ["agent:ready"]);
+    const nextApprovalId = await database.transaction(tx => grantApproval(
+      tx,
+      approvalScope(implementation, result.event.workItem.ref.iid),
+      revision,
+      new Date(start.getTime() + 10_000).toISOString(),
+    ));
+    if (!nextApprovalId) throw new Error("The second approval generation was not created.");
+
+    delayedRead.resolve(approvedIssue({ ref: result.event.workItem.ref }));
+    await expect(oldGenerationGuard).rejects.toMatchObject({ code: "RUN_CANCELLED" });
+    await expect(database.transaction(tx => database.store.getApproval(nextApprovalId, tx)))
+      .resolves.not.toBeNull();
+    const state = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancel_requested", reasonCode: "APPROVAL_LABEL_REMOVED" });
+  });
+
+  it("keeps an unavailable live approval read fail-closed without revoking evidence", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    result.provider.loadWorkItem = async () => { throw new Error("provider unavailable"); };
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+
+    await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
+      .rejects.toMatchObject({ code: "APPROVAL_CHECK_UNAVAILABLE" });
+    await expect(database.transaction(tx => database.store.getApproval(run.approvalId!, tx)))
+      .resolves.not.toBeNull();
+    const state = await database.pool.query<{ state: string; reasonCode: string | null }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    expect(state.rows[0]).toEqual({ state: "running", reasonCode: null });
+  });
+
+  it("does not perform an approval read for an independent reply", async () => {
+    const bindingId = `reply-${randomUUID()}`;
+    const snapshot = configSnapshot(bindingId, revision);
+    snapshot.files.set(
+      "workflows/implement.yaml",
+      snapshot.files.get("workflows/implement.yaml")!.replace("type: implement", "type: handle_feedback"),
+    );
+    snapshot.files.set(
+      "profiles/pilot.yaml",
+      snapshot.files.get("profiles/pilot.yaml")!.replace("permittedActions: [implement]", "permittedActions: [reply]"),
+    );
+    const config = new ConfigRepository(".");
+    config.loadConfig = async requestedRevision => {
+      if (requestedRevision !== revision) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return snapshot;
+    };
+    await setActiveRevision(revision);
+    const jobId = randomUUID();
+    await database.pool.query(`
+      INSERT INTO autoworker.jobs
+        (id, config_revision, binding_id, work_item_source_id, work_item_project_key,
+         work_item_iid, repository_source_id, repository_key, comment_subject, note_id, action, not_before)
+      VALUES ($1, $2, $3, $4, $5, 771, $4, $5, 'work_item', 772, 'reply', clock_timestamp())
+    `, [jobId, revision, bindingId, source.id, repositoryKey(source)]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, jobId));
+    if (!attemptId) throw new Error("The independent reply job could not be claimed.");
+    const attempt: AttemptRef = {
+      jobId,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const provider = new FakeProvider();
+    const loadWorkItem = vi.spyOn(provider, "loadWorkItem");
+    const control = new RunControl(database.store, config, { get: () => provider });
+
+    await expect(control.guardedDispatch({ ...attempt, effect: "reply" })(async () => "reply sent"))
+      .resolves.toBe("reply sent");
+    expect(loadWorkItem).not.toHaveBeenCalled();
   });
 });

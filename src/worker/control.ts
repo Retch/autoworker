@@ -174,40 +174,44 @@ export class RunControl {
     };
     const initial = await input.transaction(async tx => {
       const local = await this.checkLocal(tx, input, original, job, load);
-      if (!local.approval) {
-        if (remotePreflight) return { kind: "preflight", revision: local.revision } as const;
-        return { kind: "independent", result: await dispatch(tx, local.permit) } as const;
-      }
-      return { kind: "approval", revision: local.revision, approval: local.approval,
-        observedAt: await beginApprovalObservation(tx) } as const;
+      return {
+        revision: local.revision,
+        approval: local.approval,
+        observedAt: local.approval ? await beginApprovalObservation(tx) : undefined,
+      };
     });
-    if (initial.kind === "independent") return initial.result;
-    if (initial.kind === "preflight") {
-      await remotePreflight?.();
-      return input.transaction(async tx =>
-        dispatch(tx, (await this.checkLocal(tx, input, original, job, load, initial.revision)).permit));
+
+    let permitted = true;
+    let updatedAt: string | undefined;
+    if (initial.approval) {
+      const source = initial.approval.binding.workItems;
+      const ref: WorkItemRef = {
+        kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: job.workItemIid,
+      };
+      try {
+        const item = await this.providers.get(source.provider).loadWorkItem(source, ref);
+        permitted = liveApproval(item, ref, initial.approval.binding.workflow.approval.label);
+        updatedAt = item.updatedAt;
+      } catch {
+        throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
+      }
     }
 
-    const source = initial.approval.binding.workItems;
-    const ref: WorkItemRef = { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: job.workItemIid };
-    let permitted: boolean;
-    let updatedAt: string | undefined;
-    try {
-      const item = await this.providers.get(source.provider).loadWorkItem(source, ref);
-      permitted = liveApproval(item, ref, initial.approval.binding.workflow.approval.label);
-      updatedAt = item.updatedAt;
-    } catch {
-      throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
-    }
+    // A provider preflight is read-only but may be slow. Never run it after a
+    // negative live approval observation; the final local fence still runs.
     if (permitted) await remotePreflight?.();
     const checked = await input.transaction(async tx => {
-      const local = await this.checkLocal(tx, input, original, job, load, remotePreflight ? initial.revision : undefined);
-      if (permitted) return dispatch(tx, local.permit);
-      await applyRevocation(tx, {
-        scope: initial.approval.scope, approvalId: initial.approval.id,
-        reason: "APPROVAL_NOT_LIVE", occurredAt: updatedAt, observedAt: initial.observedAt,
-      });
-      return undefined;
+      const local = await this.checkLocal(
+        tx, input, original, job, load, remotePreflight ? initial.revision : undefined,
+      );
+      if (!permitted && initial.approval) {
+        await applyRevocation(tx, {
+          scope: initial.approval.scope, approvalId: initial.approval.id,
+          reason: "APPROVAL_NOT_LIVE", occurredAt: updatedAt, observedAt: initial.observedAt,
+        });
+        return null;
+      }
+      return dispatch(tx, local.permit);
     });
     if (!checked) throw new WriteDenied("APPROVAL_REVOKED");
     return checked;

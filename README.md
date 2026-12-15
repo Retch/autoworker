@@ -36,6 +36,10 @@ reconciled. Approval withdrawal revokes that approval generation, while an
 incompatible binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.
+Every write also checks the live approval and local fences immediately before
+dispatch; a zero-second delay skips waiting, not authorization. A submitted
+request may still reach GitLab after cancellation, so confirmed effects are
+recorded and uncertain responses remain fenced for reconciliation.
 
 If a bot push is confirmed but draft merge request creation has not completed,
 Autoworker retains the confirmed branch identity. A newly approved implementation
