@@ -17,7 +17,7 @@ import { runCheck } from "./check.js";
 import { commentTarget, JobBlocked, loadTaskContext, replyMarker, taskPrompt } from "./context.js";
 import { RunControl, WriteDenied } from "./control.js";
 import { commitChanges } from "./git.js";
-import { verifyPendingBotBranch } from "./pending-branch.js";
+import { verifyPendingBotBranch, type VerifiedPendingBotBranch } from "./pending-branch.js";
 import { Publisher, type PublicationResult } from "./publish.js";
 import { claimWorkerVolume } from "./volume.js";
 
@@ -132,7 +132,8 @@ export class RunWorker {
       assertRunnerAvailable();
       await this.worktrees.removeJob(repository, job.id);
       const monitor = this.control.monitor(attempt, effect, resolved.limits);
-      let intent: PublicationIntent;
+      let intent: PublicationIntent | undefined;
+      let verifiedPending: VerifiedPendingBotBranch | null = null;
       let checkResult: JobRecord["checkResult"] = "not_run";
       let runnerStarted = false;
       try {
@@ -148,7 +149,7 @@ export class RunWorker {
             return found;
           });
         }
-        const verifiedPending = pending
+        verifiedPending = pending
           ? await verifyPendingBotBranch({
               job, binding, pending, providers, worktrees: this.worktrees,
             })
@@ -248,26 +249,28 @@ export class RunWorker {
         await monitor.stop();
         if (runnerStarted && !preserveWorktree) await this.control.recordRunnerStopped(attempt);
       }
+      const publicationIntent = intent;
+      if (!publicationIntent) throw new Error("Run preparation completed without a publication intent.");
       if (checkResult === "failed") return outcome = await this.finish(attempt, "failed", "CHECK_FAILED");
-      if (!intent.candidateSha && !intent.replyMarker && !intent.adoptedSha) {
+      if (!publicationIntent.candidateSha && !publicationIntent.replyMarker && !publicationIntent.adoptedSha) {
         return outcome = await this.finish(attempt, "succeeded", "NO_CHANGES");
       }
-      if (intent.adoptedReview && verifiedPending) {
+      if (publicationIntent.adoptedReview && verifiedPending) {
         const latest = await verifyPendingBotBranch({
           job, binding, pending: verifiedPending.ownership, providers, worktrees: this.worktrees,
         });
-        if (!latest.review || latest.review.ref.iid !== intent.adoptedReview.iid ||
-            latest.review.headSha !== intent.adoptedReview.headSha) {
+        if (!latest.review || latest.review.ref.iid !== publicationIntent.adoptedReview.iid ||
+            latest.review.headSha !== publicationIntent.adoptedReview.headSha) {
           throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
         }
       }
-      if (intent.adoptedReview) {
+      if (publicationIntent.adoptedReview) {
         await this.control.assertWriteAllowed({ ...attempt, effect: "repository" });
       }
       const disposition = await inAttempt(store, attempt, async (tx, current) => {
         if (current.state === "cancel_requested") return finishJob(tx, current, "cancelled", "RUN_CANCELLED");
-        if (intent.adoptedReview) await attempt.assertQueueClaim(tx);
-        if (await insertPublication(tx, current, intent)) return "prepared";
+        if (publicationIntent.adoptedReview) await attempt.assertQueueClaim(tx);
+        if (await insertPublication(tx, current, publicationIntent)) return "prepared";
         return finishJob(tx, current, "needs_attention", "PRIOR_PUBLICATION_UNRESOLVED");
       });
       if (disposition !== "prepared") return outcome = disposition;
