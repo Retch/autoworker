@@ -114,6 +114,7 @@ interface DatabaseState {
   job: JobRecord;
   publication: PublicationRecord;
   failJobSettlement: boolean;
+  workLinkSha: string | null;
 }
 
 function database(initialJob: JobRecord, initialPublication: PublicationRecord) {
@@ -121,10 +122,25 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
     job: initialJob,
     publication: initialPublication,
     failJobSettlement: false,
+    workLinkSha: initialPublication.expectedSha,
   };
   const executeSql = vi.fn(async (sql: string, values: unknown[] = []) => {
     if (sql.includes("FROM autoworker.publications WHERE job_id = $1")) {
       return { rows: [{ ...state.publication }] };
+    }
+    if (sql.includes("FROM autoworker.work_links")) {
+      return state.job.reviewIid === null || state.publication.reviewIid === null ? { rows: [] } : {
+        rows: [{
+          branch: state.publication.branch,
+          workItemSourceId: state.job.workItemSourceId,
+          workItemProjectKey: state.job.workItemProjectKey,
+          workItemIid: state.job.workItemIid,
+          reviewIid: state.publication.reviewIid,
+          implementationBindingId: "implement",
+          targetBranch: state.publication.target,
+          confirmedSha: state.workLinkSha,
+        }],
+      };
     }
     if (sql.includes("SET dispatching = $2")) {
       const effect = values[1] as PublicationRecord["dispatching"];
@@ -237,7 +253,7 @@ function providerHarness(options: {
       defaultBranch: "main",
       credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
     })),
-    findOpenReviewByBranch: vi.fn(async () => options.observedDraft ?? null),
+    findOpenReviewByBranch: vi.fn(async () => options.observedDraft ?? options.observedReview ?? null),
     loadReview: vi.fn(async () => options.observedReview ?? review),
     createDraftReview: vi.fn(async (_source: SourceConfig, _draft: unknown, dispatch: <T>(begin: () => Promise<T>) => Promise<T>) => {
       if (options.rejectBeforeDispatch && options.writeError) throw options.writeError;
@@ -384,7 +400,112 @@ describe("publication rejection settlement", () => {
         dispatching: "push",
       });
       expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+      expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
     }
+  });
+
+  it("blocks a restarted stale linked intent without dispatching a push", async () => {
+    const beginPush = vi.fn(async () => undefined);
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(beginPush));
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "follow_up",
+        reviewIid: review.ref.iid,
+        commentSubject: "review",
+        noteId: 77,
+        commentActorId: 17,
+        commentBodySha: commentDigest("Please update this."),
+      }),
+      initialPublication: publication({
+        expectedSha: sha,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: review.ref.iid,
+        replyMarker: null,
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    fixture.state.workLinkSha = "c".repeat(40);
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("needs_attention");
+
+    expect(fixture.state.job.reasonCode).toBe("WORK_LINK_CONFLICT");
+    expect(fixture.state.publication).toMatchObject({ dispatching: null, pushedSha: null, outcome: "conflict" });
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+    expect(beginPush).not.toHaveBeenCalled();
+  });
+
+  it("blocks a linked push if branch discovery becomes ambiguous before dispatch", async () => {
+    const beginPush = vi.fn(async () => undefined);
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(beginPush));
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "follow_up",
+        reviewIid: review.ref.iid,
+      }),
+      initialPublication: publication({
+        candidateSha,
+        pushedSha: null,
+        reviewIid: review.ref.iid,
+        replyMarker: null,
+      }),
+      providerOptions: { writeEffect: "draft", observedReview: review },
+    });
+    fixture.provider.findOpenReviewByBranch.mockRejectedValueOnce(new ReviewBranchConflict());
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("needs_attention");
+
+    expect(fixture.state.job.reasonCode).toBe("WORK_LINK_CONFLICT");
+    expect(fixture.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch);
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+    expect(beginPush).not.toHaveBeenCalled();
+    expect(fixture.state.publication).toMatchObject({ dispatching: null, pushedSha: null, outcome: "conflict" });
+  });
+
+  it("observes an already armed push before applying any new-write preflight", async () => {
+    const pushJob = job({
+      action: "implement",
+      approvalId: "00000000-0000-4000-8000-000000000003",
+      reviewIid: null,
+      commentSubject: null,
+      noteId: null,
+      commentActorId: null,
+      commentBodySha: null,
+      state: "cancel_requested",
+      reasonCode: "APPROVAL_LABEL_REMOVED",
+    });
+    const fixture = makePublisher({
+      initialJob: pushJob,
+      initialPublication: publication({
+        branch: botBranch(pushJob),
+        expectedSha: null,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        dispatching: "push",
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    vi.mocked(remoteHead).mockResolvedValue(candidateSha);
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("cancelled");
+
+    expect(fixture.state.publication).toMatchObject({
+      dispatching: null, pushedSha: candidateSha, outcome: "confirmed",
+    });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    expect(pushCandidate).not.toHaveBeenCalled();
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
   });
 
   it("settles a trusted pre-push rejection as a remote-head conflict without creating a draft", async () => {
@@ -724,7 +845,8 @@ describe("publication rejection settlement", () => {
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 
-    expect(fixture.provider.loadReview).toHaveBeenCalledWith(source, review.ref);
+    expect(fixture.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch);
+    expect(fixture.provider.loadReview).not.toHaveBeenCalled();
     expect(fixture.state.job.reasonCode).toBe("REVIEW_CHANGED_OR_CLOSED");
     expect(fixture.provider.findOrReplyToThread).toHaveBeenCalledWith(
       source,

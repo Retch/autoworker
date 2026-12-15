@@ -6,9 +6,11 @@
 flowchart LR
     GL["GitLab"] -->|Webhook| D["Dispatcher"]
     D --> Q["Job queue (pg-boss)"]
-    Q --> W["Worker"]
+    Q --> S["Verified branch selection"]
+    S <-->|Linked and pending evidence| DB["Runtime database"]
+    S -->|Branch and context| W["Worker"]
     W -->|ACP| A["OpenCode"]
-    W <-->|Confirmed bot branch and linked head| DB["Runtime database"]
+    W <-->|Publication evidence| DB
     W -->|Draft MR| GL
 ```
 
@@ -32,6 +34,9 @@ Linked reviews also retain the confirmed target branch and head SHA independentl
 of job history. Each observed linked push advances that evidence only from the
 exact previously confirmed SHA. Legacy links without stored evidence stay
 unverified; the worker never fills their identity from today's remote branch.
+Fresh, pending, and linked work share one branch-selection path before context
+is loaded. A changed linked head blocks repository writes; reply-only work does
+not advance the stored branch evidence.
 
 **Label routing.** A label membership filter describes required current state.
 It does not make unrelated label changes implementation triggers. For example,

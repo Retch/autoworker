@@ -106,6 +106,8 @@ describe("linked review precedence over pending bot-branch adoption", () => {
       workItemIid: currentJob.workItemIid,
       reviewIid: review.ref.iid,
       implementationBindingId: "implement",
+      targetBranch: "main",
+      confirmedSha: sha,
     };
     const binding = {
       binding: { id: "implement" },
@@ -153,7 +155,9 @@ describe("linked review precedence over pending bot-branch adoption", () => {
       prepareWorktree: vi.fn(async () => worktree),
       finishEditing: vi.fn(async () => undefined),
     };
-    const provider = {};
+    const provider = {
+      findOpenReviewByBranch: vi.fn(async () => review),
+    };
     const worker = new RunWorker({
       store: store as never,
       config: { loadConfig: vi.fn(async () => ({})) } as never,

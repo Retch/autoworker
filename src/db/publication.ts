@@ -395,7 +395,10 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
     throw new Error("The observed write has no matching publication intent.");
   }
   if (effect.kind === "push") {
-    if (before.candidateSha !== effect.sha) throw new Error("The observed push does not match its candidate.");
+    if (before.candidateSha !== effect.sha ||
+        !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(effect.sha)) {
+      throw new Error("The observed push does not match its candidate.");
+    }
     if (before.reviewIid !== null) {
       // Use the publication's verified link even when the implementation job
       // itself has no reviewIid (for example, a linked implementation retry).

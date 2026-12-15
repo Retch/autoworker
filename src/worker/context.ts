@@ -56,6 +56,7 @@ export interface TaskContext {
 
 export async function loadTaskContext(
   job: JobRecord, binding: ResolvedBinding, providers: ProviderRegistry, link: WorkLink | null,
+  verifiedReview?: Review,
 ): Promise<TaskContext> {
   const branch = botBranch(job);
   if (job.action !== "implement" && (!link || link.reviewIid !== job.reviewIid)) {
@@ -68,7 +69,8 @@ export async function loadTaskContext(
   }
   let review: Review | null = null;
   if (link) {
-    if (link.branch !== branch || link.workItemProjectKey !== job.workItemProjectKey || link.workItemIid !== job.workItemIid) {
+    if (link.branch !== branch || link.workItemSourceId !== job.workItemSourceId ||
+        link.workItemProjectKey !== job.workItemProjectKey || link.workItemIid !== job.workItemIid) {
       throw new JobBlocked("WORK_LINK_MISMATCH");
     }
     const source = binding.repository;
@@ -76,6 +78,12 @@ export async function loadTaskContext(
     if (!isBotReview(binding, review, branch, link.reviewIid) || review.state !== "opened") {
       throw new JobBlocked("REVIEW_CHANGED_OR_CLOSED");
     }
+  } else if (verifiedReview) {
+    if (job.action !== "implement" || !isBotReview(binding, verifiedReview, branch) ||
+        verifiedReview.state !== "opened") {
+      throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+    }
+    review = verifiedReview;
   }
   const comment = job.noteId ? await loadAuthorizedComment(job, binding, providers) : null;
   return { item, review, comment };

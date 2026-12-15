@@ -232,14 +232,22 @@ target, and the exact prior SHA. An intent, candidate, reply, provider rejection
 or stale observation cannot advance it. The implementation binding recorded on
 the link is retained when feedback jobs publish.
 
-Before linked coding, the worker verifies the stored target/head against the
-unique open bot review and the remote branch. `LINKED_BRANCH_UNVERIFIED` means
-the legacy link has no confirmed target/head; `WORK_LINK_CONFLICT` means the
-durable identity or expected previous head did not match; `REMOTE_BRANCH_CHANGED`
-means the remote head differs from the confirmed one. Do not repair these by
-copying today's GitLab HEAD into the database. Independently prove the
-historical Autoworker push and its target from authoritative records, or leave
-the link blocked and use a newly approved work item. Preserve human changes.
+Fresh, pending, and linked jobs use one branch-selection path before loading
+their work-item and review context. The durable link is checked first; a bad
+link never falls back to fresh or pending ownership. Before linked coding, the
+worker verifies the stored target/head against the unique open bot review and
+the remote branch. Immediately before a linked push, it reloads the durable
+link and live review identity and verifies the remote branch still has the
+expected previous SHA.
+
+`LINKED_BRANCH_UNVERIFIED` means the legacy link has no confirmed target/head;
+`WORK_LINK_CONFLICT` means the durable identity or expected previous head did
+not match; `REMOTE_BRANCH_CHANGED` means the remote head differs from the
+confirmed one. Do not repair these by copying today's GitLab HEAD into the
+database. Independently prove the historical Autoworker push and its target
+from authoritative records, or leave the link blocked and use a newly approved
+work item. Preserve human commits; never reset or force-push them to make the
+stored head match. Reply-only work does not advance linked branch evidence.
 Cancelling a job is terminal; reapproval creates new work and never resumes the
 cancelled job.
 

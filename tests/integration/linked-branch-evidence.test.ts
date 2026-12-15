@@ -164,4 +164,19 @@ describeDatabase("PostgreSQL linked branch evidence", () => {
     const link = await database.transaction(tx => findWorkLink(tx, repositoryKey, { branch }));
     expect(link).toMatchObject({ targetBranch: null, confirmedSha: null });
   });
+
+  it("keeps the stored head unchanged when a linked job only records a reply", async () => {
+    const repositoryKey = `linked-reply-${randomUUID()}`;
+    await addLink(repositoryKey, shaA);
+    const reply = await addPush(repositoryKey, shaA, shaB);
+    await database.pool.query(`
+      UPDATE autoworker.publications
+      SET candidate_sha = NULL, reply_marker = $2, dispatching = 'reply'
+      WHERE job_id = $1
+    `, [reply.job.id, `reply:${reply.job.id}`]);
+
+    await database.transaction(tx => recordEffect(tx, reply.job, { kind: "reply", noteId: 123 }));
+    const link = await database.transaction(tx => findWorkLink(tx, repositoryKey, { branch }));
+    expect(link?.confirmedSha).toBe(shaA);
+  });
 });

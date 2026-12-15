@@ -117,6 +117,7 @@ function registry(apiThread: ReviewThread) {
       description: "Public work item description",
     })),
     loadReview: vi.fn(async () => review),
+    findOpenReviewByBranch: vi.fn(async () => review),
   };
   return { get: () => provider, provider };
 }

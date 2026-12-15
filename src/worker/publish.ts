@@ -2,7 +2,7 @@ import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import {
   armEffect, clearEffect, finishJob, finishRejectedEffect, inAttempt, readPublication, recordEffect,
-  PendingBotBranchConflict, WorkLinkConflict, type Effect, type ObservedEffect,
+  findWorkLink, PendingBotBranchConflict, WorkLinkConflict, type Effect, type ObservedEffect,
   type PublicationRecord, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
@@ -15,6 +15,7 @@ import { isBotReview } from "../workflows/review.js";
 import { commentTarget, JobBlocked, loadAuthorizedComment, reviewRef } from "./context.js";
 import { RunControl, WriteDenied } from "./control.js";
 import { pushCandidate, remoteHead } from "./git.js";
+import { assertConfirmedReview, findUniqueOpenBotReview } from "./branch.js";
 
 export type PublicationResult = TerminalState | "retry";
 type FinalPublication = Exclude<PublicationRecord["outcome"], "intent">;
@@ -74,6 +75,29 @@ export class Publisher {
       if (error instanceof ReviewBranchConflict) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
       throw error;
     }
+  }
+
+  private async assertLinkedIntent(
+    attempt: AttemptRef, job: JobRecord, binding: ResolvedBinding,
+    branch: string, target: string, expectedSha: string, reviewIid: number,
+  ): Promise<void> {
+    const link = await inAttempt(this.deps.store, attempt, tx =>
+      findWorkLink(tx, job.repositoryKey, { branch }));
+    if (!link || link.branch !== branch || link.reviewIid !== reviewIid ||
+        link.workItemSourceId !== job.workItemSourceId ||
+        link.workItemProjectKey !== job.workItemProjectKey || link.workItemIid !== job.workItemIid ||
+        (job.action === "follow_up" && job.reviewIid !== reviewIid)) {
+      throw new JobBlocked("WORK_LINK_CONFLICT");
+    }
+    if (!link.targetBranch || !link.confirmedSha) throw new JobBlocked("LINKED_BRANCH_UNVERIFIED");
+    if (link.targetBranch !== target || link.confirmedSha !== expectedSha) {
+      throw new JobBlocked("WORK_LINK_CONFLICT");
+    }
+    const discovered = await findUniqueOpenBotReview(
+      binding, this.deps.providers, branch, link.reviewIid,
+    );
+    assertConfirmedReview(link, discovered);
+    await this.checkedReview(binding, link.reviewIid, branch, target, expectedSha);
   }
 
   private dispatch(attempt: AttemptRef, effect: Effect, preflight: () => Promise<void>): DispatchWrite {
@@ -172,7 +196,10 @@ export class Publisher {
         throw new JobBlocked("PENDING_BRANCH_TARGET_CHANGED");
       }
       if (job.noteId) await loadAuthorizedComment(job, binding, this.deps.providers);
-      if (reviewIid) await this.checkedReview(binding, reviewIid, branch, target, expectedSha ?? undefined);
+      if (reviewIid) {
+        if (!expectedSha) throw new JobBlocked("LINKED_BRANCH_UNVERIFIED");
+        await this.assertLinkedIntent(attempt, job, binding, branch, target, expectedSha, reviewIid);
+      }
       else await this.assertNoOpenReview(binding, branch);
       if (await remoteHead(cache, credential, branch) !== expectedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
     };
