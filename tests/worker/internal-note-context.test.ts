@@ -198,6 +198,8 @@ describe("worker internal note context", () => {
       workItemIid: 2,
       reviewIid: 13,
       implementationBindingId: null,
+      targetBranch: null,
+      confirmedSha: null,
     };
     const executeSql = vi.fn(async (sql: string) => {
       if (sql.includes("FROM autoworker.work_links")) return { rows: [link] };

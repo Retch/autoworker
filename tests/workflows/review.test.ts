@@ -14,6 +14,8 @@ const linkedReview: WorkLink = {
   workItemIid: 11,
   reviewIid: 13,
   implementationBindingId: "implement",
+  targetBranch: "main",
+  confirmedSha: "b".repeat(40),
 };
 
 describe("review feedback classification", () => {

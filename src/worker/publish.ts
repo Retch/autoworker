@@ -2,7 +2,8 @@ import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import {
   armEffect, clearEffect, finishJob, finishRejectedEffect, inAttempt, readPublication, recordEffect,
-  PendingBotBranchConflict, type Effect, type ObservedEffect, type PublicationRecord, type TerminalState,
+  PendingBotBranchConflict, WorkLinkConflict, type Effect, type ObservedEffect,
+  type PublicationRecord, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
 import {
@@ -279,6 +280,9 @@ export class Publisher {
         try {
           await this.record(attempt, observed);
         } catch (error) {
+          if (error instanceof WorkLinkConflict) {
+            return this.finish(attempt, "needs_attention", error.code, "conflict");
+          }
           if (!(error instanceof PendingBotBranchConflict)) throw error;
           // Keep the observed request armed: its remote effect is known, but a
           // conflicting durable owner prevents safely recording or retrying it.
@@ -308,6 +312,11 @@ export class Publisher {
           await this.reply(attempt, job, binding, publication);
         }
       } catch (error) {
+        if (error instanceof WorkLinkConflict) {
+          // Keep the armed marker: the remote push is known, but its linked
+          // durable head could not be advanced without overwriting evidence.
+          return this.finish(attempt, "needs_attention", error.code, "conflict");
+        }
         if (error instanceof PendingBotBranchConflict) {
           // Keep the armed marker: the provider effect is confirmed, but its
           // durable branch ownership could not be advanced without overwriting
@@ -367,6 +376,10 @@ export class Publisher {
       try {
         await recordEffect(tx, job, observed);
       } catch (error) {
+        if (error instanceof WorkLinkConflict) {
+          await finishJob(tx, job, "needs_attention", error.code, "conflict");
+          return;
+        }
         if (!(error instanceof PendingBotBranchConflict)) throw error;
         // The preflight in recordEffect runs before publication mutation, so the
         // confirmed write remains as an armed, fenced observation for repair.

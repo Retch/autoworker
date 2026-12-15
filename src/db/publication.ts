@@ -33,6 +33,15 @@ export interface WorkLink {
   workItemIid: number;
   reviewIid: number;
   implementationBindingId: string | null;
+  targetBranch: string | null;
+  confirmedSha: string | null;
+}
+
+export class WorkLinkConflict extends Error {
+  constructor(readonly code: "WORK_LINK_CONFLICT" | "LINKED_BRANCH_UNVERIFIED" = "WORK_LINK_CONFLICT") {
+    super(code);
+    this.name = "WorkLinkConflict";
+  }
 }
 
 export interface PendingBotBranch {
@@ -168,7 +177,8 @@ export async function findWorkLink(
   const { rows: [link] } = await tx.executeSql<WorkLink>(`
     SELECT bot_branch AS branch, work_item_source_id AS "workItemSourceId",
            work_item_project_key AS "workItemProjectKey", work_item_iid::float8 AS "workItemIid",
-           review_iid::float8 AS "reviewIid", implementation_binding_id AS "implementationBindingId"
+           review_iid::float8 AS "reviewIid", implementation_binding_id AS "implementationBindingId",
+           target_branch AS "targetBranch", confirmed_sha AS "confirmedSha"
     FROM autoworker.work_links
     WHERE repository_key = $1 AND review_iid IS NOT NULL
       AND ($2::text IS NULL OR bot_branch = $2) AND ($3::bigint IS NULL OR review_iid = $3)
@@ -256,12 +266,15 @@ export async function insertPublication(
   if (adoptedSha && intent.branch && intent.adoptedReview) {
     await recordStep(tx, job, "pending_branch_adopted");
     const linked = await linkDraftReview(
-      tx, job, intent.branch, intent.adoptedReview.iid, intent.adoptedReview.url,
+      tx, job, intent.branch, intent.adoptedReview.iid, intent.target ?? "", adoptedSha,
+      intent.adoptedReview.url,
     );
     if (!linked) {
       await recordStep(tx, job, "work_link_conflict");
     } else {
-      await retirePendingBotBranch(tx, job.repositoryKey, intent.branch, adoptedSha);
+      if (!await retirePendingBotBranch(tx, job.repositoryKey, intent.branch, adoptedSha)) {
+        throw new PendingBotBranchConflict();
+      }
       await recordStep(tx, job, "draft_created");
     }
   } else if (adoptedSha) {
@@ -285,23 +298,51 @@ export async function armEffect(tx: RuntimeTransaction, job: JobRecord, effect: 
 }
 
 async function linkDraftReview(
-  tx: RuntimeTransaction, job: JobRecord, branch: string, reviewIid: number, reviewUrl?: string,
+  tx: RuntimeTransaction, job: JobRecord, branch: string, reviewIid: number,
+  targetBranch: string, confirmedSha: string, reviewUrl?: string,
 ): Promise<boolean> {
+  if (!targetBranch || targetBranch.trim() !== targetBranch ||
+      !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(confirmedSha)) {
+    throw new WorkLinkConflict("LINKED_BRANCH_UNVERIFIED");
+  }
   const { rows } = await tx.executeSql(`
     INSERT INTO autoworker.work_links
       (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
-       review_iid, review_url, implementation_binding_id)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       review_iid, review_url, implementation_binding_id, target_branch, confirmed_sha)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     ON CONFLICT DO NOTHING
     RETURNING review_iid
   `, [job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
-    reviewIid, reviewUrl ?? null, job.bindingId]);
+    reviewIid, reviewUrl ?? null, job.bindingId, targetBranch, confirmedSha]);
   if (rows.length === 1) return true;
   const existing = await findWorkLink(tx, job.repositoryKey, { branch });
   return !!existing && existing.reviewIid === reviewIid &&
+    existing.branch === branch &&
     existing.workItemSourceId === job.workItemSourceId &&
     existing.workItemProjectKey === job.workItemProjectKey &&
-    existing.workItemIid === job.workItemIid;
+    existing.workItemIid === job.workItemIid &&
+    existing.targetBranch === targetBranch &&
+    existing.confirmedSha === confirmedSha;
+}
+
+/** Advance linked evidence only for a provider-confirmed push from the exact stored head. */
+async function advanceLinkedHead(
+  tx: RuntimeTransaction, job: JobRecord, before: PublicationRecord, newSha: string,
+): Promise<void> {
+  const { branch, target, expectedSha, reviewIid } = before;
+  if (!branch || !target || !expectedSha || !reviewIid) throw new WorkLinkConflict("LINKED_BRANCH_UNVERIFIED");
+  const { rows } = await tx.executeSql(`
+    UPDATE autoworker.work_links
+    SET confirmed_sha = $9
+    WHERE repository_key = $1 AND bot_branch = $2
+      AND work_item_source_id = $3 AND work_item_project_key = $4 AND work_item_iid = $5
+      AND review_iid = $6 AND target_branch = $7 AND confirmed_sha = $8
+    RETURNING review_iid
+  `, [
+    job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
+    reviewIid, target, expectedSha, newSha,
+  ]);
+  if (rows.length !== 1) throw new WorkLinkConflict();
 }
 
 export async function clearEffect(tx: RuntimeTransaction, job: JobRecord, effect: Effect): Promise<void> {
@@ -355,7 +396,11 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
   }
   if (effect.kind === "push") {
     if (before.candidateSha !== effect.sha) throw new Error("The observed push does not match its candidate.");
-    if (job.action === "implement" && job.reviewIid === null && before.reviewIid === null &&
+    if (before.reviewIid !== null) {
+      // Use the publication's verified link even when the implementation job
+      // itself has no reviewIid (for example, a linked implementation retry).
+      await advanceLinkedHead(tx, job, before, effect.sha);
+    } else if (job.action === "implement" && job.reviewIid === null &&
         before.branch && before.target &&
         !await findWorkLink(tx, job.repositoryKey, { branch: before.branch })) {
       // Establish/advance durable ownership before mutating publication evidence.
@@ -390,12 +435,16 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
        effect.branch !== publication.branch)) {
     await recordStep(tx, job, "draft_head_conflict");
   } else if (effect.kind === "draft") {
-    const linked = await linkDraftReview(tx, job, effect.branch, effect.iid, effect.url);
+    const linked = await linkDraftReview(
+      tx, job, effect.branch, effect.iid, before.target ?? "", effect.headSha, effect.url,
+    );
     if (!linked) {
       await recordStep(tx, job, "work_link_conflict");
     } else {
-      if (job.action === "implement" && job.reviewIid === null) {
-        await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.expectedSha);
+      if (job.action === "implement" && job.reviewIid === null && before.reviewIid === null) {
+        if (!await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.expectedSha)) {
+          throw new PendingBotBranchConflict();
+        }
       }
       await recordStep(tx, job, "draft_created");
     }

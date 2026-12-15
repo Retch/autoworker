@@ -216,6 +216,33 @@ never interpreted as an empty result.
   owner. Inspect the authoritative GitLab branch and MR state and resolve it
   manually; never reset or delete unexpected remote state.
 
+## Linked review branch evidence
+
+Migration 006 adds nullable `target_branch` and `confirmed_sha` to durable work
+links. The columns must be both null or both present; targets must be trimmed
+and non-empty, and SHA values must be lowercase 40- or 64-character hex. The
+migration deliberately does not backfill old links from current GitLab state,
+publication history, or branch names.
+
+New review links persist the target and head that were verified when the bot
+review was adopted or observed after draft creation. A later confirmed push to
+a linked branch advances the stored head in the same transaction as the
+publication evidence, conditional on repository, branch, work item, review,
+target, and the exact prior SHA. An intent, candidate, reply, provider rejection,
+or stale observation cannot advance it. The implementation binding recorded on
+the link is retained when feedback jobs publish.
+
+Before linked coding, the worker verifies the stored target/head against the
+unique open bot review and the remote branch. `LINKED_BRANCH_UNVERIFIED` means
+the legacy link has no confirmed target/head; `WORK_LINK_CONFLICT` means the
+durable identity or expected previous head did not match; `REMOTE_BRANCH_CHANGED`
+means the remote head differs from the confirmed one. Do not repair these by
+copying today's GitLab HEAD into the database. Independently prove the
+historical Autoworker push and its target from authoritative records, or leave
+the link blocked and use a newly approved work item. Preserve human changes.
+Cancelling a job is terminal; reapproval creates new work and never resumes the
+cancelled job.
+
 ## Internal GitLab notes
 
 - At ingress, inspect note-level `object_attributes.internal` and the legacy
@@ -241,7 +268,7 @@ never interpreted as an empty result.
 
 ## CLI and deployment handoff
 
-- The migration owner applies `migrateRuntime`, including migrations 003–005,
+- The migration owner applies `migrateRuntime`, including migrations 003–006,
   and configures the pg-boss queues before registering consumers.
   Register `createEventHandler` with `registerEventConsumer`, along with
   `registerFailedEventConsumer`. The dispatcher needs provider read access

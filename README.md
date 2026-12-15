@@ -8,7 +8,7 @@ flowchart LR
     D --> Q["Job queue (pg-boss)"]
     Q --> W["Worker"]
     W -->|ACP| A["OpenCode"]
-    W <-->|Confirmed branch ownership| DB["Runtime database"]
+    W <-->|Confirmed bot branch and linked head| DB["Runtime database"]
     W -->|Draft MR| GL
 ```
 
@@ -28,6 +28,10 @@ Before a new push or draft, the worker checks every open review on the exact bot
 source branch in the configured project, regardless of target branch or author.
 Any match—or multiple distinct matches—blocks publication rather than being
 treated as an unused branch.
+Linked reviews also retain the confirmed target branch and head SHA independently
+of job history. Each observed linked push advances that evidence only from the
+exact previously confirmed SHA. Legacy links without stored evidence stay
+unverified; the worker never fills their identity from today's remote branch.
 
 **Label routing.** A label membership filter describes required current state.
 It does not make unrelated label changes implementation triggers. For example,
@@ -129,7 +133,7 @@ controlled HTTP responses. They do not call a live GitLab instance, use real
 credentials, or make real model requests. The review integration suite is also
 database-independent.
 
-The four PostgreSQL integration suites use the real runtime migrations and
+The PostgreSQL integration suites use the real runtime migrations and
 transactions. At Vitest collection time they are skipped only when
 `AUTOWORKER_TEST_DATABASE_URL` is unset or empty; skipping does not attempt a
 database connection. A non-empty value opts those suites in. Malformed or

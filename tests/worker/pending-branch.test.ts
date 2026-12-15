@@ -699,6 +699,8 @@ describe("durable pending bot-branch ownership", () => {
       workItemIid: currentJob.workItemIid,
       reviewIid: 10,
       implementationBindingId: currentJob.bindingId,
+      targetBranch: "main",
+      confirmedSha: shaA,
     };
     const review: Review = {
       ref: { sourceId: source.id, projectId: source.projectId, kind: "review", iid: 10 },

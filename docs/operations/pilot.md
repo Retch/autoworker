@@ -157,7 +157,7 @@ lingering if your host policy permits it. The shipped units start on demand.
 ### Readiness and startup ownership
 
 Dispatcher retries the database connection, applies runtime migrations
-001–005 and pg-boss migrations, configures the event/dead-letter/run queues and
+001–006 and pg-boss migrations, configures the event/dead-letter/run queues and
 grants worker access, including access to the pending bot-branch ownership
 table. Migration 005 retains branch identity independently of job and
 publication history. It backfills only unique, confirmed implementation pushes
@@ -170,6 +170,26 @@ probes the runtime migrations and queue configuration. Readiness can be
 healthy before first config activation; webhook POSTs then return
 `NO_ACTIVE_REVISION`. The worker waits for the runtime schema, queue policies,
 and grants; it starts pg-boss with migrations and supervision disabled.
+
+Migration 006 stores the verified target branch and confirmed head on each
+linked review. Existing links remain with both evidence fields null; migration
+does not infer their history from the current GitLab branch or job rows.
+
+### Upgrade to linked branch evidence
+
+For an upgrade that includes migration 006, pause webhook intake and stop the
+worker before changing versions. Resolve or record every armed publication,
+then back up PostgreSQL, the worker runtime volume, the config repository, and
+the skill store together. Deploy matching dispatcher and worker versions. The
+dispatcher is the sole runtime migration owner: start it to apply migrations
+001–006 and pg-boss changes, verify `/readyz`, then start the matching worker.
+Do not run a second migration owner or start an older worker against the new
+schema.
+
+If rollback is required, restore the coordinated backup and reconcile GitLab
+branches, reviews, and submitted writes before resuming the old version. Do not
+roll back by dropping the new columns in place; their confirmed values may be
+the only durable evidence of a published branch head.
 
 The worker locks and binds its runtime volume, sweeps abandoned runs, cleans
 settled worktrees, and only then registers the run consumer. Worker health
@@ -290,6 +310,14 @@ default target.
   unsettled, including an intent with no armed dispatch or an ambiguous write.
   Reconcile its authoritative remote effect before allowing any new job to
   adopt or write to that repository.
+- `REVIEW_ALREADY_EXISTS` means an open review already uses the bot source
+  branch, regardless of target or author. `REVIEW_BRANCH_CONFLICT` means
+  multiple distinct local reviews use it; both block new push/draft dispatch.
+- `LINKED_BRANCH_UNVERIFIED` means a legacy linked review has no stored
+  confirmed target/head. `WORK_LINK_CONFLICT` means the linked owner or
+  expected previous head did not match. Do not fill missing evidence from
+  today's remote HEAD. Independently prove the historical bot push and target,
+  or leave it blocked and use a newly approved work item.
 
 For these outcomes, inspect `jobs get <id>`, the durable publication and
 completed-step details, and the authoritative GitLab branch/MR. A linked
@@ -307,6 +335,13 @@ independent approval, target, and exact GitLab head from authoritative records.
 If any part cannot be proved, leave the branch untouched and use the project's
 manual review process; do not delete pending records or clear an ambiguity
 marker merely to unblock the queue.
+
+Legacy linked reviews are also left unverified by migration 006. If historical
+Autoworker evidence cannot independently prove their target and confirmed head,
+preserve the review and branch, keep the old job terminal, and use the project's
+manual review process before starting a new approved work item. Human changes
+are never reset or force-pushed, and cancellation never resumes the cancelled
+job.
 
 Run `doctor` as an explicit operator diagnostic in a fresh worker-image
 container on the same networks. Give it only scratch runtime storage and the
