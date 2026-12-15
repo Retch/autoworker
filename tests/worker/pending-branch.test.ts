@@ -138,11 +138,11 @@ function memoryTransaction(initial: PendingBotBranch | null = null) {
       }] : [] };
     }
     if (sql.includes("UPDATE autoworker.pending_bot_branches")) {
-      const previous = values[10] as string;
+      const previous = values[5] as string;
       if (!state.pending || state.pending.confirmedSha !== previous) return { rows: [] };
-      state.pending.confirmedApprovalId = values[7] as string;
-      state.pending.confirmedSha = values[8] as string;
-      state.pending.confirmedJobId = values[9] as string;
+      state.pending.confirmedApprovalId = values[2] as string;
+      state.pending.confirmedSha = values[3] as string;
+      state.pending.confirmedJobId = values[4] as string;
       state.pending.confirmedAt = "2026-12-01 10:01:00+00";
       return { rows: [{ repositoryKey: state.pending.repositoryKey }] };
     }

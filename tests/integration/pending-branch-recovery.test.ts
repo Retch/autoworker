@@ -4,8 +4,8 @@ import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import {
-  botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication, recordEffect,
-  recordPendingBotBranch, retirePendingBotBranch,
+  botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication,
+  PendingBotBranchConflict, recordEffect, recordPendingBotBranch, retirePendingBotBranch,
 } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeStore, RuntimeTransaction } from "../../src/db/store.js";
 import { Publisher } from "../../src/worker/publish.js";
@@ -352,16 +352,46 @@ describe("PostgreSQL pending bot-branch recovery", () => {
     await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
     await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
     const next = await createJob({ state: "publishing", attempt: true, itemIid: 101 });
+    const ownerBeforeAdvance = await store.transaction(tx =>
+      findPendingBotBranch(tx, job.repositoryKey, branch));
+    expect(ownerBeforeAdvance).toMatchObject({
+      repositoryKey: job.repositoryKey,
+      branch,
+      workItemSourceId: job.workItemSourceId,
+      workItemProjectKey: job.workItemProjectKey,
+      workItemIid: job.workItemIid,
+      implementationBindingId: job.bindingId,
+      confirmedApprovalId: job.approvalId,
+      targetBranch: "main",
+      confirmedSha: shaA,
+      confirmedJobId: job.id,
+    });
 
     await expect(store.transaction(tx =>
-      recordPendingBotBranch(tx, next.job!, branch, "main", shaB, "d".repeat(40)))).rejects.toThrow();
-    await store.transaction(tx => recordPendingBotBranch(tx, next.job!, branch, "main", shaB, shaA));
+      recordPendingBotBranch(tx, next.job!, branch, "main", shaB, "d".repeat(40))))
+      .rejects.toBeInstanceOf(PendingBotBranchConflict);
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch)))
+      .toEqual(ownerBeforeAdvance);
 
-    await store.transaction(tx => retirePendingBotBranch(tx, job.repositoryKey, branch, shaA));
-    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch))).toMatchObject({
+    await store.transaction(tx => recordPendingBotBranch(tx, next.job!, branch, "main", shaB, shaA));
+    const ownerAfterAdvance = await store.transaction(tx =>
+      findPendingBotBranch(tx, job.repositoryKey, branch));
+    expect(ownerAfterAdvance).toMatchObject({
+      repositoryKey: job.repositoryKey,
+      branch,
+      workItemSourceId: job.workItemSourceId,
+      workItemProjectKey: job.workItemProjectKey,
+      workItemIid: job.workItemIid,
+      implementationBindingId: job.bindingId,
+      targetBranch: "main",
+      confirmedApprovalId: next.job!.approvalId,
       confirmedSha: shaB,
       confirmedJobId: next.id,
     });
+
+    await store.transaction(tx => recordPendingBotBranch(tx, next.job!, branch, "main", shaB, shaA));
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch)))
+      .toEqual(ownerAfterAdvance);
   });
 
   it("persists an adopted SHA as confirmed without fabricating a push or succeeding before a draft", async () => {

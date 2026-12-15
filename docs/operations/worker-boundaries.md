@@ -156,9 +156,10 @@ pinned package are pending runtime verification.
 - A confirmed first push creates the owner row in the same transaction that
   records `pushed_sha` and the `pushed` step. A later confirmed push advances
   that row only when the owner is unchanged and the stored head equals the
-  publication's expected old SHA. A retry of the same confirmed effect is
-  idempotent. Conflicting owners or unexpected old SHAs are not overwritten;
-  the submitted publication remains fenced for operator reconciliation.
+  publication's expected old SHA. Repeated evidence of the identical confirmed
+  SHA is idempotent and preserves the confirming job and timestamp. Conflicting
+  owners or unexpected old SHAs are not overwritten; the submitted publication
+  remains fenced for operator reconciliation.
 - Only a newly claimed implementation job can adopt an unlinked pending
   branch. The current binding, work-item identity, target repository, and
   approval generation must match the recorded owner. Its approval must be

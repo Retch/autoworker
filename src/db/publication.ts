@@ -140,13 +140,12 @@ export async function recordPendingBotBranch(
 
   const advanced = await tx.executeSql(`
     UPDATE autoworker.pending_bot_branches
-    SET confirmed_approval_id = $8, confirmed_sha = $9, confirmed_job_id = $10,
+    SET confirmed_approval_id = $3, confirmed_sha = $4, confirmed_job_id = $5,
         confirmed_at = clock_timestamp()
-    WHERE repository_key = $1 AND bot_branch = $2 AND confirmed_sha = $11
+    WHERE repository_key = $1 AND bot_branch = $2 AND confirmed_sha = $6
     RETURNING repository_key
   `, [
-    job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
-    job.bindingId, target, job.approvalId, confirmedSha, job.id, expectedPreviousSha,
+    job.repositoryKey, branch, job.approvalId, confirmedSha, job.id, expectedPreviousSha,
   ]);
   if (advanced.rows.length !== 1) throw new PendingBotBranchConflict();
 }
