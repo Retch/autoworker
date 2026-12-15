@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PgBoss } from "pg-boss";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
@@ -23,7 +23,12 @@ const sourceFile = [
 
 type MutableConfigSnapshot = Omit<ConfigSnapshot, "files"> & { files: Map<string, string> };
 
-function configSnapshot(configRevision: string, waitSeconds?: number, profileId = "pilot"): MutableConfigSnapshot {
+function configSnapshot(
+  bindingId: string,
+  configRevision: string,
+  waitSeconds?: number,
+  profileId = "pilot",
+): MutableConfigSnapshot {
   const approvalDelay = waitSeconds === undefined ? "" : `  waitSeconds: ${waitSeconds}\n`;
   return {
     revision: configRevision,
@@ -38,7 +43,7 @@ function configSnapshot(configRevision: string, waitSeconds?: number, profileId 
         `profile: ${profileId}`, "slots:", "  workItems: issues", "  repository: target", "approval:",
         "  label: agent:ready", approvalDelay, "action:", "  type: implement",
       ].filter(Boolean).join("\n")],
-      ["bindings/implement.yaml", "id: implement\nworkflow: implement\nslots:\n  issues: gitlab\n  target: gitlab\n"],
+      [`bindings/${bindingId}.yaml`, `id: ${bindingId}\nworkflow: implement\nslots:\n  issues: gitlab\n  target: gitlab\n`],
       ["skills/catalog.yaml", "skills: {}\n"],
       ["skills.lock.yaml", "skills: {}\n"],
     ]),
@@ -49,8 +54,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
   let database: IsolatedTestDatabase;
   let originalRevision: string | null = null;
   const deliveryIds: string[] = [];
-  const jobIds: string[] = [];
-  const approvalIds: string[] = [];
+  const ownedBindingIds = new Set<string>();
 
   beforeAll(async () => {
     database = await openIsolatedTestDatabase("approval");
@@ -61,16 +65,46 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     if (!database) return;
     try {
       await database.cleanup(async pool => {
-        if (jobIds.length) await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [jobIds]);
-        if (deliveryIds.length) await pool.query("DELETE FROM autoworker.deliveries WHERE id = ANY($1::uuid[])", [deliveryIds]);
-        if (approvalIds.length) {
-          await pool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [approvalIds]);
+        const bindingIds = [...ownedBindingIds];
+        try {
+          if (bindingIds.length) {
+            await pool.query("DELETE FROM autoworker.jobs WHERE binding_id = ANY($1::text[])", [bindingIds]);
+          }
+          if (deliveryIds.length) {
+            await pool.query("DELETE FROM autoworker.deliveries WHERE id = ANY($1::uuid[])", [deliveryIds]);
+          }
+          if (bindingIds.length) {
+            await pool.query(
+              "DELETE FROM autoworker.approval_generations WHERE binding_id = ANY($1::text[])", [bindingIds],
+            );
+            await pool.query(
+              "DELETE FROM autoworker.approval_withdrawals WHERE binding_id = ANY($1::text[])", [bindingIds],
+            );
+            await pool.query(
+              "DELETE FROM autoworker.binding_invalidations WHERE binding_id = ANY($1::text[])", [bindingIds],
+            );
+            const { rows: [remaining] } = await pool.query<{
+              generations: string;
+              withdrawals: string;
+              invalidations: string;
+            }>(`
+              SELECT
+                (SELECT count(*)::text FROM autoworker.approval_generations
+                 WHERE binding_id = ANY($1::text[])) AS generations,
+                (SELECT count(*)::text FROM autoworker.approval_withdrawals
+                 WHERE binding_id = ANY($1::text[])) AS withdrawals,
+                (SELECT count(*)::text FROM autoworker.binding_invalidations
+                 WHERE binding_id = ANY($1::text[])) AS invalidations
+            `, [bindingIds]);
+            expect(remaining).toEqual({ generations: "0", withdrawals: "0", invalidations: "0" });
+          }
+        } finally {
+          await pool.query(
+            "UPDATE autoworker.active_revision SET revision = $1 WHERE singleton",
+            [originalRevision],
+          );
         }
       });
-      await database.pool.query(
-        "UPDATE autoworker.active_revision SET revision = $1 WHERE singleton",
-        [originalRevision],
-      );
     } finally {
       await database.close();
     }
@@ -90,12 +124,14 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     activeProfileId?: string;
     liveApproved?: boolean;
   }) {
+    const bindingId = `approval-${randomUUID()}`;
+    ownedBindingIds.add(bindingId);
     const changesOnActivation = options.activeWaitSeconds !== undefined || options.activeProfileId !== undefined;
     const acceptedRevision = changesOnActivation ? "b".repeat(40) : revision;
     const activeRevision = changesOnActivation ? revision : acceptedRevision;
-    const accepted = configSnapshot(acceptedRevision, options.acceptedWaitSeconds);
+    const accepted = configSnapshot(bindingId, acceptedRevision, options.acceptedWaitSeconds);
     const active = changesOnActivation
-      ? configSnapshot(activeRevision, options.activeWaitSeconds, options.activeProfileId ?? "pilot")
+      ? configSnapshot(bindingId, activeRevision, options.activeWaitSeconds, options.activeProfileId ?? "pilot")
       : accepted;
     const snapshots = new Map([[acceptedRevision, accepted], [activeRevision, active]]);
     await setActiveRevision(activeRevision);
@@ -143,15 +179,35 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     const delivery = { ...pendingDelivery, rawPayload: pendingDelivery.rawPayload };
     await database.transaction(tx => handler(tx, delivery, new AbortController().signal));
 
-    const persisted = await database.pool.query<{ id: string; notBefore: Date; approvalId: string }>(
-      'SELECT id, not_before AS "notBefore", approval_id AS "approvalId" FROM autoworker.jobs WHERE delivery_id = $1',
+    const persisted = await database.pool.query<{
+      id: string;
+      bindingId: string;
+      notBefore: Date;
+      approvalId: string;
+    }>(
+      'SELECT id, binding_id AS "bindingId", not_before AS "notBefore", approval_id AS "approvalId" FROM autoworker.jobs WHERE delivery_id = $1',
       [id],
     );
-    for (const row of persisted.rows) {
-      jobIds.push(row.id);
-      approvalIds.push(row.approvalId);
-    }
-    return { persisted: persisted.rows, queueCalls, provider, event, config, id };
+    return { persisted: persisted.rows, queueCalls, provider, event, config, id, bindingId };
+  }
+
+  async function disableBinding(result: Awaited<ReturnType<typeof schedule>>): Promise<void> {
+    const nextRevision = "d".repeat(40);
+    const previous = configSnapshot(result.bindingId, revision);
+    const disabled = configSnapshot(result.bindingId, nextRevision);
+    disabled.files.set(
+      `bindings/${result.bindingId}.yaml`,
+      `id: ${result.bindingId}\nworkflow: implement\nenabled: false\nslots:\n  issues: gitlab\n  target: gitlab\n`,
+    );
+    const snapshots = new Map([[revision, previous], [nextRevision, disabled]]);
+    const config = new ConfigRepository(".");
+    config.loadConfig = async requestedRevision => {
+      const value = snapshots.get(requestedRevision);
+      if (!value) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return value;
+    };
+
+    await database.transaction(tx => revokeOnRevisionChange(config)(tx, revision, nextRevision));
   }
 
   it.each([
@@ -202,7 +258,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       labelsAdded: [],
       labelsRemoved: ["agent:ready"],
     };
-    const config = resolveConfig(configSnapshot(revision));
+    const config = resolveConfig(configSnapshot(result.bindingId, revision));
     await database.transaction(tx => revokeFromAuthenticatedEvent(tx, withdrawal, config));
     const state = await database.pool.query<{ state: string; reasonCode: string }>(
       'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
@@ -232,7 +288,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       labelsRemoved: ["agent:ready"],
     };
     await database.transaction(tx => revokeFromAuthenticatedEvent(
-      tx, withdrawal, resolveConfig(configSnapshot(revision)),
+      tx, withdrawal, resolveConfig(configSnapshot(result.bindingId, revision)),
     ));
     const state = await database.pool.query<{ state: string; reasonCode: string; terminalAt: Date | null }>(
       'SELECT state, reason_code AS "reasonCode", terminal_at AS "terminalAt" FROM autoworker.jobs WHERE id = $1',
@@ -241,11 +297,11 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(state.rows[0]).toMatchObject({ state: "cancel_requested", reasonCode: "APPROVAL_LABEL_REMOVED" });
     expect(state.rows[0].terminalAt).toBeNull();
 
-    const configSnapshotForReapproval = configSnapshot(revision);
+    const configSnapshotForReapproval = configSnapshot(result.bindingId, revision);
     const config = new ConfigRepository(".");
     config.loadConfig = async () => configSnapshotForReapproval;
     const activeConfig = resolveConfig(configSnapshotForReapproval);
-    const binding = activeConfig.bindings.get("implement");
+    const binding = activeConfig.bindings.get(result.bindingId);
     if (!binding) throw new Error("The implementation binding is missing.");
     result.provider.setIssueLabels(result.event.workItem.ref, ["agent:ready"]);
     const nextApprovalId = await database.transaction(tx => grantApproval(
@@ -278,22 +334,8 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     const result = await schedule({});
     const run = result.persisted[0];
     if (!run) throw new Error("The approved run was not persisted.");
-    const nextRevision = "d".repeat(40);
-    const previous = configSnapshot(revision);
-    const disabled = configSnapshot(nextRevision);
-    disabled.files.set(
-      "bindings/implement.yaml",
-      "id: implement\nworkflow: implement\nenabled: false\nslots:\n  issues: gitlab\n  target: gitlab\n",
-    );
-    const snapshots = new Map([[revision, previous], [nextRevision, disabled]]);
-    const config = new ConfigRepository(".");
-    config.loadConfig = async requestedRevision => {
-      const value = snapshots.get(requestedRevision);
-      if (!value) throw new Error(`Missing test revision ${requestedRevision}.`);
-      return value;
-    };
 
-    await database.transaction(tx => revokeOnRevisionChange(config)(tx, revision, nextRevision));
+    await disableBinding(result);
     const state = await database.pool.query<{ state: string; reasonCode: string }>(
       'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1', [run.id],
     );
@@ -301,21 +343,45 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(result.provider.draftWrites).toHaveLength(0);
   });
 
+  it("keeps a second binding schedulable after the first binding is disabled", async () => {
+    const first = await schedule({});
+    const firstJob = first.persisted[0];
+    if (!firstJob) throw new Error("The first approved run was not persisted.");
+
+    await disableBinding(first);
+    const second = await schedule({});
+
+    const firstState = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
+      [firstJob.id],
+    );
+    expect(firstState.rows[0]).toEqual({ state: "cancelled", reasonCode: "BINDING_CHANGED" });
+    expect(second.event.occurredAt).toBeUndefined();
+    expect(second.persisted).toHaveLength(1);
+    expect(second.queueCalls).toHaveLength(1);
+
+    const invalidations = await database.pool.query<{ bindingId: string }>(
+      'SELECT binding_id AS "bindingId" FROM autoworker.binding_invalidations WHERE binding_id = $1',
+      [firstJob.bindingId],
+    );
+    expect(invalidations.rows).toEqual([{ bindingId: firstJob.bindingId }]);
+  });
+
   it("revokes a waiting generation when its binding is repointed to another target", async () => {
     const result = await schedule({});
     const run = result.persisted[0];
     if (!run) throw new Error("The approved run was not persisted.");
     const nextRevision = "e".repeat(40);
-    const previous = configSnapshot(revision);
-    const repointed = configSnapshot(nextRevision);
+    const previous = configSnapshot(result.bindingId, revision);
+    const repointed = configSnapshot(result.bindingId, nextRevision);
     repointed.files.set("sources/alternate.yaml", [
       "id: alternate", "provider: gitlab", "baseUrl: https://gitlab.example.test", "projectId: 6",
       "webhookSecretRef: TEST_WEBHOOK", "webhookVerification: legacy-secret", "botTokenRef: TEST_BOT",
       "policy:", "  botUserId: 900", "  authorizedActorIds: [17]",
     ].join("\n"));
     repointed.files.set(
-      "bindings/implement.yaml",
-      "id: implement\nworkflow: implement\nslots:\n  issues: gitlab\n  target: alternate\n",
+      `bindings/${result.bindingId}.yaml`,
+      `id: ${result.bindingId}\nworkflow: implement\nslots:\n  issues: gitlab\n  target: alternate\n`,
     );
     const snapshots = new Map([[revision, previous], [nextRevision, repointed]]);
     const config = new ConfigRepository(".");

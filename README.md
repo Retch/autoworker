@@ -146,7 +146,10 @@ The database test harness verifies the connected database identity and holds a
 session advisory lock to serialize cooperating test processes. Fixtures use
 unique identifiers, clean up only rows they created, and do not truncate or
 reset a shared schema. Repeated test runs can use the same explicitly
-disposable database.
+disposable database. Approval fixtures use a fresh `approval-<uuid>` binding
+per scenario, remove jobs and approval fences by those owned bindings, remove
+deliveries by their exact IDs, verify fixture rows are gone, and restore the
+previous active revision while holding the lock.
 
 The fake ACP process tests rely on POSIX process-group signals. Run them on
 Linux (or another compatible POSIX host); they do not launch a real model.
