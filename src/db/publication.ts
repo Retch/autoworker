@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AttemptRef, JobRecord, JobState, RuntimeStore, RuntimeTransaction } from "./store.js";
+import { providerId } from "./store.js";
 
 export type Effect = "push" | "draft" | "reply";
 
@@ -11,6 +12,10 @@ export interface PublicationIntent {
   reviewIid: number | null;
   reviewUrl: string | null;
   replyMarker: string | null;
+  /** Existing, independently verified branch head adopted from durable ownership. */
+  adoptedSha?: string | null;
+  /** A verified open bot MR already exists at the adopted head. */
+  adoptedReview?: { iid: number; url?: string; headSha: string } | null;
 }
 
 export interface PublicationRecord extends PublicationIntent {
@@ -30,9 +35,132 @@ export interface WorkLink {
   implementationBindingId: string | null;
 }
 
+export interface PendingBotBranch {
+  repositoryKey: string;
+  branch: string;
+  workItemSourceId: string;
+  workItemProjectKey: string;
+  workItemIid: number;
+  implementationBindingId: string;
+  confirmedApprovalId: string;
+  targetBranch: string;
+  confirmedSha: string;
+  confirmedJobId: string;
+  confirmedAt: string;
+}
+
+export class PendingBotBranchConflict extends Error {
+  constructor(readonly code:
+    | "PENDING_BRANCH_OWNERSHIP_CONFLICT"
+    | "PENDING_BRANCH_PUBLICATION_UNRESOLVED" = "PENDING_BRANCH_OWNERSHIP_CONFLICT") {
+    super(code === "PENDING_BRANCH_PUBLICATION_UNRESOLVED"
+      ? "The pending bot branch has an unsettled publication."
+      : "The pending bot branch has conflicting durable ownership.");
+    this.name = "PendingBotBranchConflict";
+  }
+}
+
 export function botBranch(job: Pick<JobRecord, "workItemProjectKey" | "workItemIid">): string {
   const project = createHash("sha256").update(job.workItemProjectKey).digest("hex");
   return `autoworker/${project}/${job.workItemIid}`;
+}
+
+export async function findPendingBotBranch(
+  tx: RuntimeTransaction, repositoryKey: string, branch: string, lock = false,
+): Promise<PendingBotBranch | null> {
+  const { rows: [row] } = await tx.executeSql<Omit<PendingBotBranch, "workItemIid"> & { workItemIid: string }>(`
+    SELECT repository_key AS "repositoryKey", bot_branch AS branch,
+           work_item_source_id AS "workItemSourceId", work_item_project_key AS "workItemProjectKey",
+           work_item_iid::text AS "workItemIid", implementation_binding_id AS "implementationBindingId",
+           confirmed_approval_id AS "confirmedApprovalId",
+           target_branch AS "targetBranch", confirmed_sha AS "confirmedSha",
+           confirmed_job_id AS "confirmedJobId", confirmed_at::text AS "confirmedAt"
+    FROM autoworker.pending_bot_branches
+    WHERE repository_key = $1 AND bot_branch = $2${lock ? " FOR UPDATE" : ""}
+  `, [repositoryKey, branch]);
+  return row ? { ...row, workItemIid: providerId(row.workItemIid) } : null;
+}
+
+export async function hasUnresolvedBranchPublication(
+  tx: RuntimeTransaction, repositoryKey: string, branch: string,
+): Promise<boolean> {
+  const { rows } = await tx.executeSql(`
+    SELECT 1
+    FROM autoworker.publications p
+    JOIN autoworker.jobs j ON j.id = p.job_id
+    WHERE j.repository_key = $1 AND p.bot_branch = $2
+      AND (p.dispatching IS NOT NULL OR p.outcome IN ('intent', 'ambiguous'))
+    LIMIT 1
+  `, [repositoryKey, branch]);
+  return rows.length > 0;
+}
+
+function samePendingOwner(existing: PendingBotBranch, job: JobRecord, target: string): boolean {
+  return existing.repositoryKey === job.repositoryKey &&
+    existing.branch === botBranch(job) &&
+    existing.workItemSourceId === job.workItemSourceId &&
+    existing.workItemProjectKey === job.workItemProjectKey &&
+    existing.workItemIid === job.workItemIid &&
+    existing.implementationBindingId === job.bindingId &&
+    existing.targetBranch === target;
+}
+
+/** Record only a confirmed implementation push, preserving first-writer ownership. */
+export async function recordPendingBotBranch(
+  tx: RuntimeTransaction, job: JobRecord, branch: string, target: string, confirmedSha: string,
+  expectedPreviousSha: string | null,
+): Promise<void> {
+  if (job.action !== "implement" || job.reviewIid !== null || !job.approvalId || branch !== botBranch(job) ||
+      !target || !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(confirmedSha) ||
+      (expectedPreviousSha !== null && !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(expectedPreviousSha))) {
+    throw new PendingBotBranchConflict();
+  }
+  const values = [
+    job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
+    job.bindingId, target, confirmedSha, job.id,
+  ];
+  if (expectedPreviousSha === null) {
+    const inserted = await tx.executeSql(`
+      INSERT INTO autoworker.pending_bot_branches
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         implementation_binding_id, confirmed_approval_id, target_branch, confirmed_sha, confirmed_job_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      ON CONFLICT (repository_key, bot_branch) DO NOTHING
+      RETURNING repository_key
+    `, [...values.slice(0, 6), job.approvalId, ...values.slice(6)]);
+    if (inserted.rows.length === 1) return;
+  }
+
+  const existing = await findPendingBotBranch(tx, job.repositoryKey, branch, true);
+  if (!existing) throw new PendingBotBranchConflict();
+  if (samePendingOwner(existing, job, target) && existing.confirmedSha === confirmedSha) return;
+  if (!samePendingOwner(existing, job, target) || existing.confirmedSha !== expectedPreviousSha) {
+    throw new PendingBotBranchConflict();
+  }
+
+  const advanced = await tx.executeSql(`
+    UPDATE autoworker.pending_bot_branches
+    SET confirmed_approval_id = $8, confirmed_sha = $9, confirmed_job_id = $10,
+        confirmed_at = clock_timestamp()
+    WHERE repository_key = $1 AND bot_branch = $2 AND confirmed_sha = $11
+    RETURNING repository_key
+  `, [
+    job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
+    job.bindingId, target, job.approvalId, confirmedSha, job.id, expectedPreviousSha,
+  ]);
+  if (advanced.rows.length !== 1) throw new PendingBotBranchConflict();
+}
+
+/** Retire only the exact pending head linked to a confirmed draft MR. */
+export async function retirePendingBotBranch(
+  tx: RuntimeTransaction, repositoryKey: string, branch: string, confirmedSha: string,
+): Promise<boolean> {
+  const { rows } = await tx.executeSql(`
+    DELETE FROM autoworker.pending_bot_branches
+    WHERE repository_key = $1 AND bot_branch = $2 AND confirmed_sha = $3
+    RETURNING repository_key
+  `, [repositoryKey, branch, confirmedSha]);
+  return rows.length === 1;
 }
 
 export async function findWorkLink(
@@ -80,24 +208,66 @@ export async function insertPublication(
   tx: RuntimeTransaction, job: JobRecord, intent: PublicationIntent,
 ): Promise<boolean> {
   if (job.state !== "running") return false;
+  const adoptedSha = intent.adoptedSha ?? null;
+  if (adoptedSha) {
+    if (job.action !== "implement" || job.reviewIid !== null || !job.approvalId ||
+        !intent.branch || !intent.target ||
+        intent.expectedSha !== adoptedSha ||
+        (intent.adoptedReview && intent.adoptedReview.headSha !== adoptedSha)) {
+      throw new PendingBotBranchConflict();
+    }
+    const pending = await findPendingBotBranch(tx, job.repositoryKey, intent.branch, true);
+    if (!pending || !samePendingOwner(pending, job, intent.target) ||
+        pending.confirmedApprovalId === job.approvalId || pending.confirmedSha !== adoptedSha) {
+      throw new PendingBotBranchConflict();
+    }
+    if (await hasUnresolvedBranchPublication(tx, job.repositoryKey, intent.branch)) {
+      throw new PendingBotBranchConflict("PENDING_BRANCH_PUBLICATION_UNRESOLVED");
+    }
+  } else if (intent.adoptedReview) {
+    throw new PendingBotBranchConflict();
+  }
   const { rows } = await tx.executeSql(`
     INSERT INTO autoworker.publications
-      (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, review_iid, review_url, reply_marker)
-    SELECT $1, $2, $3, $4, $5, $6, $7, $8
+      (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha,
+       review_iid, review_url, review_head_sha, reply_marker)
+    SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
     WHERE $5::text IS NULL OR NOT EXISTS (
       SELECT 1 FROM autoworker.publications p JOIN autoworker.jobs j ON j.id = p.job_id
-      WHERE j.repository_key = $9 AND p.bot_branch = $2 AND p.candidate_sha IS NOT NULL
+      WHERE j.repository_key = $11 AND p.bot_branch = $2 AND p.candidate_sha IS NOT NULL
         AND p.outcome IN ('intent', 'ambiguous')
         AND (p.dispatching IN ('push', 'draft') OR p.pushed_sha IS NULL OR p.review_iid IS NULL)
     )
     ON CONFLICT DO NOTHING
     RETURNING job_id
-  `, [job.id, intent.branch, intent.target, intent.expectedSha, intent.candidateSha, intent.reviewIid,
-    intent.reviewUrl, intent.replyMarker, job.repositoryKey]);
+  `, [
+    job.id, intent.branch, intent.target, intent.expectedSha, intent.candidateSha, adoptedSha,
+    intent.adoptedReview?.iid ?? intent.reviewIid,
+    intent.adoptedReview?.url ?? intent.reviewUrl,
+    intent.adoptedReview?.headSha ?? null,
+    intent.replyMarker,
+    job.repositoryKey,
+  ]);
   if (!rows.length) return false;
-  await tx.executeSql(`
+  const changed = await tx.executeSql(`
     UPDATE autoworker.jobs SET state = 'publishing' WHERE id = $1 AND attempt_id = $2
+    RETURNING id
   `, [job.id, job.attemptId]);
+  if (changed.rows.length !== 1) throw new Error("The publication attempt changed before its intent was saved.");
+  if (adoptedSha && intent.branch && intent.adoptedReview) {
+    await recordStep(tx, job, "pending_branch_adopted");
+    const linked = await linkDraftReview(
+      tx, job, intent.branch, intent.adoptedReview.iid, intent.adoptedReview.url,
+    );
+    if (!linked) {
+      await recordStep(tx, job, "work_link_conflict");
+    } else {
+      await retirePendingBotBranch(tx, job.repositoryKey, intent.branch, adoptedSha);
+      await recordStep(tx, job, "draft_created");
+    }
+  } else if (adoptedSha) {
+    await recordStep(tx, job, "pending_branch_adopted");
+  }
   return true;
 }
 
@@ -106,13 +276,33 @@ export async function armEffect(tx: RuntimeTransaction, job: JobRecord, effect: 
   const { rows } = await tx.executeSql(`
     UPDATE autoworker.publications SET dispatching = $2, updated_at = clock_timestamp()
     WHERE job_id = $1 AND dispatching IS NULL AND outcome = 'intent'
-      AND CASE $2 WHEN 'push' THEN pushed_sha IS NULL AND candidate_sha IS NOT NULL
+      AND CASE $2 WHEN 'push' THEN candidate_sha IS NOT NULL AND pushed_sha IS DISTINCT FROM candidate_sha
                   WHEN 'draft' THEN review_iid IS NULL AND pushed_sha IS NOT NULL
                   WHEN 'reply' THEN reply_note_id IS NULL AND reply_marker IS NOT NULL
           END
     RETURNING job_id
   `, [job.id, effect]);
   return rows.length === 1;
+}
+
+async function linkDraftReview(
+  tx: RuntimeTransaction, job: JobRecord, branch: string, reviewIid: number, reviewUrl?: string,
+): Promise<boolean> {
+  const { rows } = await tx.executeSql(`
+    INSERT INTO autoworker.work_links
+      (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+       review_iid, review_url, implementation_binding_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT DO NOTHING
+    RETURNING review_iid
+  `, [job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
+    reviewIid, reviewUrl ?? null, job.bindingId]);
+  if (rows.length === 1) return true;
+  const existing = await findWorkLink(tx, job.repositoryKey, { branch });
+  return !!existing && existing.reviewIid === reviewIid &&
+    existing.workItemSourceId === job.workItemSourceId &&
+    existing.workItemProjectKey === job.workItemProjectKey &&
+    existing.workItemIid === job.workItemIid;
 }
 
 export async function clearEffect(tx: RuntimeTransaction, job: JobRecord, effect: Effect): Promise<void> {
@@ -158,6 +348,22 @@ export type ObservedEffect =
 
 /** Call under the attempt job lock, including for a cancel-requested job. */
 export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effect: ObservedEffect): Promise<void> {
+  const before = await readPublication(tx, job.id, true);
+  if (!before) throw new Error("The observed write has no matching publication intent.");
+  if (before.dispatching !== effect.kind &&
+      !(effect.kind === "reply" && before.dispatching === null && before.replyNoteId === null && before.replyMarker)) {
+    throw new Error("The observed write has no matching publication intent.");
+  }
+  if (effect.kind === "push") {
+    if (before.candidateSha !== effect.sha) throw new Error("The observed push does not match its candidate.");
+    if (job.action === "implement" && job.reviewIid === null && before.reviewIid === null &&
+        before.branch && before.target &&
+        !await findWorkLink(tx, job.repositoryKey, { branch: before.branch })) {
+      // Establish/advance durable ownership before mutating publication evidence.
+      // A conflict leaves the armed marker intact for either direct or settled recovery.
+      await recordPendingBotBranch(tx, job, before.branch, before.target, effect.sha, before.expectedSha);
+    }
+  }
   const { rows } = await tx.executeSql(`
     UPDATE autoworker.publications
     SET dispatching = NULL, updated_at = clock_timestamp(),
@@ -166,33 +372,37 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
         reply_note_id = COALESCE($6, reply_note_id), review_head_sha = COALESCE($7, review_head_sha)
     WHERE job_id = $1 AND (dispatching = $2 OR
       ($2 = 'reply' AND dispatching IS NULL AND reply_note_id IS NULL AND reply_marker IS NOT NULL))
-    RETURNING job_id
+    RETURNING job_id, bot_branch AS branch, target_branch AS target,
+              expected_branch_sha AS "expectedSha", pushed_sha AS "pushedSha",
+              review_iid::float8 AS "reviewIid"
   `, [job.id, effect.kind, effect.kind === "push" ? effect.sha : null,
     effect.kind === "draft" ? effect.iid : null, effect.kind === "draft" ? effect.url ?? null : null,
     effect.kind === "reply" ? effect.noteId : null, effect.kind === "draft" ? effect.headSha : null]);
-  if (!rows.length) throw new Error("The observed write has no matching publication intent.");
-  if (effect.kind === "draft" && effect.headSha !== effect.expectedSha) {
+  const publication = rows[0] as {
+    branch: string | null;
+    target: string | null;
+    expectedSha: string | null;
+    pushedSha: string | null;
+    reviewIid: number | null;
+  } | undefined;
+  if (!publication) throw new Error("The observed write has no matching publication intent.");
+  if (effect.kind === "draft" &&
+      (effect.headSha !== effect.expectedSha || effect.expectedSha !== publication.pushedSha ||
+       effect.branch !== publication.branch)) {
     await recordStep(tx, job, "draft_head_conflict");
   } else if (effect.kind === "draft") {
-    const link = await tx.executeSql(`
-      INSERT INTO autoworker.work_links
-        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
-         review_iid, review_url, implementation_binding_id)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      ON CONFLICT DO NOTHING
-      RETURNING review_iid
-    `, [job.repositoryKey, effect.branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
-      effect.iid, effect.url ?? null, job.bindingId]);
-    if (!link.rows.length) {
-      const existing = await findWorkLink(tx, job.repositoryKey, { branch: effect.branch });
-      if (!existing || existing.reviewIid !== effect.iid || existing.workItemSourceId !== job.workItemSourceId ||
-          existing.workItemProjectKey !== job.workItemProjectKey || existing.workItemIid !== job.workItemIid) {
-        await recordStep(tx, job, "work_link_conflict");
+    const linked = await linkDraftReview(tx, job, effect.branch, effect.iid, effect.url);
+    if (!linked) {
+      await recordStep(tx, job, "work_link_conflict");
+    } else {
+      if (job.action === "implement" && job.reviewIid === null) {
+        await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.expectedSha);
       }
+      await recordStep(tx, job, "draft_created");
     }
   }
-  const step = effect.kind === "push" ? "pushed" : effect.kind === "draft" ? "draft_created" : "reply_posted";
-  await recordStep(tx, job, step);
+  if (effect.kind === "push") await recordStep(tx, job, "pushed");
+  if (effect.kind === "reply") await recordStep(tx, job, "reply_posted");
 }
 
 export async function recordStep(

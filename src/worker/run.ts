@@ -2,8 +2,9 @@ import type { FileHandle } from "node:fs/promises";
 import { resolveConfig } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import {
-  botBranch, findWorkLink, finishJob, inAttempt, insertPublication, readPublication, recordStep,
-  type PublicationIntent, type TerminalState,
+  botBranch, findPendingBotBranch, findWorkLink, finishJob, hasUnresolvedBranchPublication, inAttempt,
+  insertPublication, PendingBotBranchConflict, readPublication, recordStep,
+  type PendingBotBranch, type PublicationIntent, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore } from "../db/store.js";
 import type { ProviderRegistry } from "../providers/registry.js";
@@ -16,6 +17,7 @@ import { runCheck } from "./check.js";
 import { commentTarget, JobBlocked, loadTaskContext, replyMarker, taskPrompt } from "./context.js";
 import { RunControl, WriteDenied } from "./control.js";
 import { commitChanges } from "./git.js";
+import { verifyPendingBotBranch } from "./pending-branch.js";
 import { Publisher, type PublicationResult } from "./publish.js";
 import { claimWorkerVolume } from "./volume.js";
 
@@ -132,9 +134,25 @@ export class RunWorker {
       const monitor = this.control.monitor(attempt, effect, resolved.limits);
       let intent: PublicationIntent;
       let checkResult: JobRecord["checkResult"] = "not_run";
+      let runnerStarted = false;
       try {
         const branch = botBranch(job);
         const link = await inAttempt(store, attempt, tx => findWorkLink(tx, job.repositoryKey, { branch }));
+        let pending: PendingBotBranch | null = null;
+        if (job.action === "implement" && !link) {
+          pending = await inAttempt(store, attempt, async (tx, current) => {
+            const found = await findPendingBotBranch(tx, current.repositoryKey, branch, true);
+            if (found && await hasUnresolvedBranchPublication(tx, current.repositoryKey, branch)) {
+              throw new JobBlocked("PENDING_BRANCH_PUBLICATION_UNRESOLVED");
+            }
+            return found;
+          });
+        }
+        const verifiedPending = pending
+          ? await verifyPendingBotBranch({
+              job, binding, pending, providers, worktrees: this.worktrees,
+            })
+          : null;
         const context = await loadTaskContext(job, binding, providers, link);
         const { review } = context;
         const marker = context.comment ? replyMarker(binding, job) : null;
@@ -143,21 +161,36 @@ export class RunWorker {
           const existing = await providers.get(source.provider).findOrReplyToThread(source, ref, { kind: "find_reply", marker });
           if (existing.kind === "reply") return outcome = await this.finish(attempt, "succeeded", "COMMENT_ALREADY_ANSWERED");
         }
-        let target = review?.targetBranch ?? null;
+        let target = review?.targetBranch ?? verifiedPending?.ownership.targetBranch ?? null;
         let candidateSha: string | null = null;
         let replyBody: string | null = null;
-        if (job.action === "clarify") {
+        if (verifiedPending?.review) {
+          intent = {
+            branch, target, expectedSha: verifiedPending.ownership.confirmedSha, candidateSha: null,
+            reviewIid: null, reviewUrl: null, replyMarker: null,
+            adoptedSha: verifiedPending.ownership.confirmedSha,
+            adoptedReview: {
+              iid: verifiedPending.review.ref.iid,
+              url: verifiedPending.review.url,
+              headSha: verifiedPending.review.headSha,
+            },
+          };
+        } else if (job.action === "clarify") {
           replyBody = "Could you clarify what you need? Use `@autoworker explain …` for an answer or `@autoworker fix …` to request a change.";
         } else if (job.replyTemplate === "approval_required") {
           replyBody = "I did not make changes. A fix needs a live implementation approval on the linked work item and an enabled feedback workflow.";
         } else {
-          const base = await this.worktrees.fetchBase(repository,
-            review ? { reviewIid: review.ref.iid, expectedSha: review.headSha } : undefined);
+          const base = review
+            ? await this.worktrees.fetchBase(repository, { reviewIid: review.ref.iid, expectedSha: review.headSha })
+            : verifiedPending
+              ? { sha: verifiedPending.baseSha, defaultBranch: verifiedPending.ownership.targetBranch }
+              : await this.worktrees.fetchBase(repository);
           target ??= base.defaultBranch;
           const skills = await prepareProfileSkills(snapshot, binding.profile.id);
           const modelApiKey = await this.deps.readModelKey(binding.profile.model.split("/")[0]);
           const worktree = await this.worktrees.prepareWorktree(repository, base.sha, job.id);
           await this.control.recordRunnerStarting(attempt);
+          runnerStarted = true;
           monitor.signal.throwIfAborted();
           const deadlineAt = performance.now() + resolved.limits.codingDeadlineSeconds * 1000;
           const result = await runAgent({
@@ -172,8 +205,9 @@ export class RunWorker {
             await this.worktrees.finishEditing(worktree);
             candidateSha = await commitChanges(worktree);
             const check = binding.workflow.action.check;
-            if (candidateSha && check) {
-              const checkWorktree = await this.worktrees.prepareCheckCheckout(repository, worktree, candidateSha);
+            const checkSha = candidateSha ?? verifiedPending?.ownership.confirmedSha;
+            if (checkSha && check) {
+              const checkWorktree = await this.worktrees.prepareCheckCheckout(repository, worktree, checkSha);
               const timeout = AbortSignal.timeout(Math.max(1, Math.floor(deadlineAt - performance.now())));
               try {
                 checkResult = await runCheck(checkWorktree, check, AbortSignal.any([monitor.signal, timeout])) ? "passed" : "failed";
@@ -198,22 +232,41 @@ export class RunWorker {
         monitor.signal.throwIfAborted();
         if (candidateSha && checkResult !== "failed") await this.worktrees.pinCandidate(repository, job.id, candidateSha);
         if (replyBody && checkResult !== "failed") await this.worktrees.stageReply(repository, job.id, replyBody);
-        intent = {
-          branch, target, expectedSha: review?.headSha ?? null, candidateSha,
-          reviewIid: review?.ref.iid ?? null, reviewUrl: review?.url ?? null, replyMarker: replyBody ? marker : null,
-        };
+        if (!verifiedPending?.review) {
+          intent = {
+            branch, target, expectedSha: review?.headSha ?? verifiedPending?.ownership.confirmedSha ?? null,
+            candidateSha, reviewIid: review?.ref.iid ?? null, reviewUrl: review?.url ?? null,
+            replyMarker: replyBody ? marker : null,
+            adoptedSha: verifiedPending?.ownership.confirmedSha ?? null,
+          };
+        }
       } catch (error) {
         preserveWorktree = error instanceof RunnerError && error.code === "ACP_CLEANUP_UNCONFIRMED";
         if (preserveWorktree) this.deps.onRunnerCleanupUnconfirmed?.();
         throw error;
       } finally {
         await monitor.stop();
-        if (!preserveWorktree) await this.control.recordRunnerStopped(attempt);
+        if (runnerStarted && !preserveWorktree) await this.control.recordRunnerStopped(attempt);
       }
       if (checkResult === "failed") return outcome = await this.finish(attempt, "failed", "CHECK_FAILED");
-      if (!intent.candidateSha && !intent.replyMarker) return outcome = await this.finish(attempt, "succeeded", "NO_CHANGES");
+      if (!intent.candidateSha && !intent.replyMarker && !intent.adoptedSha) {
+        return outcome = await this.finish(attempt, "succeeded", "NO_CHANGES");
+      }
+      if (intent.adoptedReview && verifiedPending) {
+        const latest = await verifyPendingBotBranch({
+          job, binding, pending: verifiedPending.ownership, providers, worktrees: this.worktrees,
+        });
+        if (!latest.review || latest.review.ref.iid !== intent.adoptedReview.iid ||
+            latest.review.headSha !== intent.adoptedReview.headSha) {
+          throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+        }
+      }
+      if (intent.adoptedReview) {
+        await this.control.assertWriteAllowed({ ...attempt, effect: "repository" });
+      }
       const disposition = await inAttempt(store, attempt, async (tx, current) => {
         if (current.state === "cancel_requested") return finishJob(tx, current, "cancelled", "RUN_CANCELLED");
+        if (intent.adoptedReview) await attempt.assertQueueClaim(tx);
         if (await insertPublication(tx, current, intent)) return "prepared";
         return finishJob(tx, current, "needs_attention", "PRIOR_PUBLICATION_UNRESOLVED");
       });
@@ -228,6 +281,9 @@ export class RunWorker {
         return outcome = await this.finish(attempt, "needs_attention", "RUNNER_STOP_UNCONFIRMED");
       }
       if (error instanceof JobBlocked) return outcome = await this.finish(attempt, "needs_attention", error.code);
+      if (error instanceof PendingBotBranchConflict) {
+        return outcome = await this.finish(attempt, "needs_attention", error.code);
+      }
       if (error instanceof ReviewHeadChanged) return outcome = await this.finish(attempt, "needs_attention", "REMOTE_BRANCH_CHANGED");
       if (error instanceof RunnerError) return outcome = await this.finish(attempt, "failed", error.code);
       if (error instanceof WriteDenied && !["APPROVAL_CHECK_UNAVAILABLE", "ACTIVE_REVISION_MOVED"].includes(error.code)) {

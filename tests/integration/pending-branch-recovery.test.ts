@@ -1,0 +1,586 @@
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { migrateRuntime } from "../../src/db/migrate.js";
+import {
+  botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication, recordEffect,
+  recordPendingBotBranch, retirePendingBotBranch,
+} from "../../src/db/publication.js";
+import { RuntimeStore, type JobRecord } from "../../src/db/store.js";
+import { Publisher } from "../../src/worker/publish.js";
+import { remoteHead } from "../../src/worker/git.js";
+import { resolveConfig } from "../../src/config/resolve.js";
+
+vi.mock("../../src/worker/git.js", () => ({
+  remoteHead: vi.fn(),
+  commitChanges: vi.fn(),
+  pushCandidate: vi.fn(),
+}));
+vi.mock("../../src/config/resolve.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../src/config/resolve.js")>();
+  return { ...actual, resolveConfig: vi.fn() };
+});
+
+const databaseUrl = process.env.AUTOWORKER_TEST_DATABASE_URL;
+const integration = databaseUrl ? describe : describe.skip;
+const revision = "a".repeat(40);
+const shaA = "b".repeat(40);
+const shaB = "c".repeat(40);
+
+integration("PostgreSQL pending bot-branch recovery", () => {
+  let pool: Pool;
+  let store: RuntimeStore;
+  const createdJobs: string[] = [];
+  const createdApprovals: string[] = [];
+  const createdLinkBranches: string[] = [];
+
+  beforeAll(async () => {
+    pool = new Pool({ connectionString: databaseUrl });
+    await migrateRuntime(pool);
+    store = new RuntimeStore(pool);
+  });
+
+  afterAll(async () => {
+    if (createdJobs.length) {
+      await pool.query(`
+        DELETE FROM autoworker.pending_bot_branches
+        WHERE confirmed_job_id = ANY($1::uuid[])
+      `, [createdJobs]);
+      await pool.query(`
+        DELETE FROM autoworker.work_links
+        WHERE repository_key = 'gitlab:https://gitlab.example.com:5'
+          AND bot_branch = ANY($1::text[])
+      `, [createdLinkBranches]);
+      await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
+      await pool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [createdApprovals]);
+    }
+    await pool?.end();
+  });
+
+  async function createJob(options: {
+    action?: "implement" | "follow_up";
+    itemIid?: number;
+    bindingId?: string;
+    state?: JobRecord["state"];
+    terminal?: boolean;
+    attempt?: boolean;
+  } = {}) {
+    const id = randomUUID();
+    const attemptId = randomUUID();
+    const approvalId = randomUUID();
+    createdApprovals.push(approvalId);
+    const itemIid = options.itemIid ?? 42;
+    const bindingId = options.bindingId ?? "implement";
+    await pool.query(`
+      UPDATE autoworker.approval_generations
+      SET revoked_at = clock_timestamp(), revocation_reason = 'TEST_REPLACED'
+      WHERE binding_id = $1 AND work_item_source_id = 'gitlab'
+        AND work_item_project_key = 'gitlab:https://gitlab.example.com:5'
+        AND work_item_iid = $2 AND revoked_at IS NULL
+    `, [bindingId, itemIid]);
+    const { rows: [next] } = await pool.query(`
+      SELECT COALESCE(MAX(generation), 0) + 1 AS generation
+      FROM autoworker.approval_generations
+      WHERE binding_id = $1 AND work_item_source_id = 'gitlab'
+        AND work_item_project_key = 'gitlab:https://gitlab.example.com:5'
+        AND work_item_iid = $2
+    `, [bindingId, itemIid]);
+    await pool.query(`
+      INSERT INTO autoworker.approval_generations
+        (id, binding_id, work_item_source_id, work_item_project_key, work_item_iid,
+         repository_key, generation, config_revision, granted_at)
+      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', $3,
+        'gitlab:https://gitlab.example.com:5', $4, $5, clock_timestamp())
+    `, [approvalId, bindingId, itemIid, next.generation, revision]);
+    createdJobs.push(id);
+    await pool.query(`
+      INSERT INTO autoworker.jobs
+        (id, config_revision, binding_id, approval_id, work_item_source_id, work_item_project_key,
+         work_item_iid, repository_source_id, repository_key, action, not_before, state,
+         terminal_at, attempt_id)
+      VALUES ($1, $2, $3, $4, 'gitlab', 'gitlab:https://gitlab.example.com:5', $5,
+              'gitlab', 'gitlab:https://gitlab.example.com:5', $6, clock_timestamp(), $7,
+              CASE WHEN $8 THEN clock_timestamp() END, CASE WHEN $9 THEN $10::uuid END)
+    `, [
+      id, revision, bindingId, approvalId, itemIid,
+      options.action ?? "implement", options.state ?? "running", options.terminal ?? false,
+      options.attempt ?? false, attemptId,
+    ]);
+    const { rows: [job] } = await pool.query("SELECT * FROM autoworker.jobs WHERE id = $1", [id]);
+    return { id, attemptId, job: await store.getJob(id) };
+  }
+
+  async function insertPushIntent(id: string, branch: string, dispatching: "push" | "draft" | null = "push") {
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, dispatching)
+      VALUES ($1, $2, 'main', NULL, $3, $4)
+    `, [id, branch, shaA, dispatching]);
+  }
+
+  it("registers migration 5 and exposes durable branch ownership independently of job retention", async () => {
+    const { rows } = await pool.query("SELECT version FROM autoworker.schema_migrations ORDER BY version");
+    expect(rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5]);
+    const { rows: table } = await pool.query(`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = 'autoworker' AND table_name = 'pending_bot_branches'
+    `);
+    expect(table).toHaveLength(1);
+
+    const original = await createJob({ state: "succeeded", terminal: true, itemIid: 100 });
+    const branch = botBranch(original.job!);
+    await pool.query(`
+      INSERT INTO autoworker.pending_bot_branches
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         implementation_binding_id, confirmed_approval_id, target_branch, confirmed_sha, confirmed_job_id)
+      VALUES ('gitlab:https://gitlab.example.com:5', $1, 'gitlab',
+        'gitlab:https://gitlab.example.com:5', 100, 'implement', $2, 'main', $3, $4)
+    `, [branch, original.job!.approvalId, shaA, original.id]);
+
+    await pool.query("DELETE FROM autoworker.jobs WHERE id = $1", [original.id]);
+
+    const pending = await store.transaction(tx =>
+      findPendingBotBranch(tx, "gitlab:https://gitlab.example.com:5", branch));
+    expect(pending).toMatchObject({ confirmedSha: shaA, confirmedJobId: original.id });
+    expect(await store.getJob(original.id)).toBeNull();
+  });
+
+  it("backfills only uniquely provable pushes and excludes linked or unresolved history", async () => {
+    const schema = `pending_backfill_${randomUUID().replaceAll("-", "")}`;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`CREATE SCHEMA ${schema}`);
+      await client.query(`
+        CREATE TABLE ${schema}.jobs (
+          id uuid PRIMARY KEY, repository_key text NOT NULL, action text NOT NULL,
+          work_item_source_id text NOT NULL, work_item_project_key text NOT NULL,
+          work_item_iid bigint NOT NULL, binding_id text NOT NULL, approval_id uuid NOT NULL
+        );
+        CREATE TABLE ${schema}.publications (
+          job_id uuid NOT NULL, bot_branch text, target_branch text, pushed_sha text,
+          review_iid bigint, dispatching text, outcome text NOT NULL, updated_at timestamptz NOT NULL
+        );
+        CREATE TABLE ${schema}.work_links (repository_key text NOT NULL, bot_branch text NOT NULL)
+      `);
+      const repository = `backfill-${randomUUID()}`;
+      const insert = async (options: {
+        branch: string;
+        target?: string | null;
+        outcome?: "intent" | "confirmed" | "ambiguous" | "abandoned";
+        dispatching?: "push" | "draft" | null;
+        reviewIid?: number | null;
+        pushedSha?: string | null;
+      }) => {
+        const id = randomUUID();
+        await client.query(`
+          INSERT INTO ${schema}.jobs
+            (id, repository_key, action, work_item_source_id, work_item_project_key,
+             work_item_iid, binding_id, approval_id)
+          VALUES ($1, $2, 'implement', 'gitlab', 'project', 42, 'implement', $3)
+        `, [id, repository, randomUUID()]);
+        await client.query(`
+          INSERT INTO ${schema}.publications
+            (job_id, bot_branch, target_branch, pushed_sha, review_iid, dispatching, outcome, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())
+        `, [
+          id, options.branch, options.target === undefined ? "main" : options.target,
+          options.pushedSha === undefined ? shaA : options.pushedSha,
+          options.reviewIid ?? null, options.dispatching ?? null, options.outcome ?? "abandoned",
+        ]);
+      };
+
+      await insert({ branch: "autoworker/eligible" });
+      await insert({ branch: "autoworker/intent", outcome: "intent" });
+      await insert({ branch: "autoworker/no-target", target: null });
+      await insert({ branch: "autoworker/linked", reviewIid: 7 });
+      await client.query(
+        `INSERT INTO ${schema}.work_links (repository_key, bot_branch) VALUES ($1, $2)`,
+        [repository, "autoworker/linked-by-work-link"],
+      );
+      await insert({ branch: "autoworker/linked-by-work-link" });
+      await insert({ branch: "autoworker/duplicate" });
+      await insert({ branch: "autoworker/duplicate" });
+      await insert({ branch: "autoworker/armed", dispatching: "push" });
+      await insert({ branch: "autoworker/ambiguous", outcome: "ambiguous" });
+      await insert({ branch: "autoworker/no-sha", pushedSha: null });
+
+      const migration = await readFile(
+        new URL("../../db/migrations/005_pending_bot_branches.sql", import.meta.url), "utf8",
+      );
+      await client.query(migration.replaceAll("autoworker.", `${schema}.`));
+      const { rows } = await client.query(
+        `SELECT bot_branch FROM ${schema}.pending_bot_branches ORDER BY bot_branch`,
+      );
+      expect(rows.map(row => row.bot_branch)).toEqual(["autoworker/eligible", "autoworker/intent"]);
+      await client.query("ROLLBACK");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  });
+
+  it("records push ownership, retries same effects idempotently, and advances only from the expected SHA", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 101 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch);
+    const job = await store.getJob(original.id);
+    if (!job) throw new Error("Missing test job.");
+
+    await store.transaction(tx => recordEffect(tx, job, { kind: "push", sha: shaA }));
+    await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
+    await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
+    const next = await createJob({ state: "publishing", attempt: true, itemIid: 101 });
+
+    await expect(store.transaction(tx =>
+      recordPendingBotBranch(tx, next.job!, branch, "main", shaB, "d".repeat(40)))).rejects.toThrow();
+    await store.transaction(tx => recordPendingBotBranch(tx, next.job!, branch, "main", shaB, shaA));
+
+    await store.transaction(tx => retirePendingBotBranch(tx, job.repositoryKey, branch, shaA));
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch))).toMatchObject({
+      confirmedSha: shaB,
+      confirmedJobId: next.id,
+    });
+  });
+
+  it("persists an adopted SHA as confirmed without fabricating a push or succeeding before a draft", async () => {
+    const confirmed = await createJob({ state: "publishing", attempt: true, itemIid: 102 });
+    const branch = botBranch(confirmed.job!);
+    await insertPushIntent(confirmed.id, branch);
+    await store.transaction(tx => recordEffect(tx, confirmed.job!, { kind: "push", sha: shaA }));
+    await pool.query("UPDATE autoworker.publications SET outcome = 'abandoned' WHERE job_id = $1", [confirmed.id]);
+
+    const fresh = await createJob({ state: "running", attempt: true, itemIid: 102 });
+    const inserted = await store.transaction(transaction => insertPublication(transaction, fresh.job!, {
+      branch,
+      target: "main",
+      expectedSha: shaA,
+      candidateSha: null,
+      reviewIid: null,
+      reviewUrl: null,
+      replyMarker: null,
+      adoptedSha: shaA,
+    }));
+
+    expect(inserted).toBe(true);
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, review_iid FROM autoworker.publications WHERE job_id = $1
+    `, [fresh.id]);
+    expect(publication).toEqual({ candidate_sha: null, pushed_sha: shaA, review_iid: null });
+    const { rows: [state] } = await pool.query(
+      "SELECT state, completed_steps FROM autoworker.jobs WHERE id = $1", [fresh.id],
+    );
+    expect(state.state).toBe("publishing");
+    expect(state.completed_steps).toContain("pending_branch_adopted");
+    expect(state.completed_steps).not.toContain("pushed");
+    expect(await store.transaction(tx => findPendingBotBranch(tx, fresh.job!.repositoryKey, branch)))
+      .toMatchObject({ confirmedSha: shaA });
+  });
+
+  it("blocks adoption while any publication for that bot branch is unresolved", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 108 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch, null);
+    const fresh = await createJob({ state: "running", attempt: true, itemIid: 108 });
+    await store.transaction(tx =>
+      recordPendingBotBranch(tx, original.job!, branch, "main", shaA, null));
+
+    await expect(store.transaction(tx => hasUnresolvedBranchPublication(tx, fresh.job!.repositoryKey, branch)))
+      .resolves.toBe(true);
+    await expect(store.transaction(tx => insertPublication(tx, fresh.job!, {
+      branch,
+      target: "main",
+      expectedSha: shaA,
+      candidateSha: null,
+      reviewIid: null,
+      reviewUrl: null,
+      replyMarker: null,
+      adoptedSha: shaA,
+    }))).rejects.toMatchObject({ code: "PENDING_BRANCH_PUBLICATION_UNRESOLVED" });
+  });
+
+  it("keeps an ambiguous publication fenced even if its dispatch marker was cleared", async () => {
+    const original = await createJob({ state: "needs_attention", terminal: true, itemIid: 109 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch, null);
+    await pool.query(`
+      UPDATE autoworker.publications SET outcome = 'ambiguous'
+      WHERE job_id = $1
+    `, [original.id]);
+    await store.transaction(tx =>
+      recordPendingBotBranch(tx, original.job!, branch, "main", shaA, null));
+
+    await expect(store.transaction(tx => hasUnresolvedBranchPublication(tx, original.job!.repositoryKey, branch)))
+      .resolves.toBe(true);
+  });
+
+  it("atomically links an exact existing bot review and retires only its adopted head", async () => {
+    const original = await createJob({ state: "cancelled", terminal: true, itemIid: 110 });
+    const branch = botBranch(original.job!);
+    createdLinkBranches.push(branch);
+    await store.transaction(tx =>
+      recordPendingBotBranch(tx, original.job!, branch, "main", shaA, null));
+    const adopter = await createJob({ state: "running", attempt: true, itemIid: 110 });
+    const reviewUrl = "https://gitlab.example.com/project/-/merge_requests/110";
+
+    await store.transaction(tx => insertPublication(tx, adopter.job!, {
+      branch,
+      target: "main",
+      expectedSha: shaA,
+      candidateSha: null,
+      reviewIid: null,
+      reviewUrl: null,
+      replyMarker: null,
+      adoptedSha: shaA,
+      adoptedReview: { iid: 110, url: reviewUrl, headSha: shaA },
+    }));
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, review_iid, review_url, review_head_sha
+      FROM autoworker.publications WHERE job_id = $1
+    `, [adopter.id]);
+    expect(publication).toEqual({
+      candidate_sha: null,
+      pushed_sha: shaA,
+      review_iid: 110,
+      review_url: reviewUrl,
+      review_head_sha: shaA,
+    });
+    expect(await store.transaction(tx => findPendingBotBranch(tx, adopter.job!.repositoryKey, branch))).toBeNull();
+    const link = await store.transaction(tx => tx.executeSql(`
+      SELECT bot_branch, review_iid, review_url, work_item_iid
+      FROM autoworker.work_links WHERE repository_key = $1 AND bot_branch = $2
+    `, [adopter.job!.repositoryKey, branch]));
+    expect(link.rows[0]).toEqual({
+      bot_branch: branch, review_iid: 110, review_url: reviewUrl, work_item_iid: "110",
+    });
+    const { rows: [state] } = await pool.query(
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [adopter.id],
+    );
+    expect(state.completed_steps).toEqual(["pending_branch_adopted", "draft_created"]);
+  });
+
+  it("keeps an adopted pushed SHA incomplete during settled-job reconciliation without writing", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 111 });
+    const branch = botBranch(original.job!);
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha)
+      VALUES ($1, $2, 'main', $3, NULL, $3)
+    `, [original.id, branch, shaA]);
+    const access = vi.fn();
+    const publisher = new Publisher({
+      store,
+      config: {} as never,
+      control: {} as never,
+      providers: { get: () => ({ repositoryAccess: access }) } as never,
+      worktrees: {} as never,
+    });
+
+    await store.transaction(tx => publisher.reconcileSettled(tx, original.job!));
+
+    expect(access).not.toHaveBeenCalled();
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, review_iid, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [original.id]);
+    expect(publication).toEqual({
+      candidate_sha: null, pushed_sha: shaA, review_iid: null, dispatching: null, outcome: "abandoned",
+    });
+    const { rows: [job] } = await pool.query(
+      "SELECT state, reason_code FROM autoworker.jobs WHERE id = $1", [original.id],
+    );
+    expect(job).toEqual({ state: "needs_attention", reason_code: "PUBLICATION_INCOMPLETE" });
+  });
+
+  it("settles a reconciled push-owner conflict with evidence and keeps the repository fenced", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 112 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch);
+    await pool.query(`
+      INSERT INTO autoworker.pending_bot_branches
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         implementation_binding_id, confirmed_approval_id, target_branch, confirmed_sha, confirmed_job_id)
+      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', 999, 'other-binding',
+        $3, 'main', $4, $5)
+    `, [original.job!.repositoryKey, branch, original.job!.approvalId, shaB, original.id]);
+    vi.mocked(remoteHead).mockResolvedValue(shaA);
+    const provider = {
+      repositoryAccess: vi.fn(async () => ({
+        credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
+      })),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", {
+        enabled: true,
+        repositoryKey: original.job!.repositoryKey,
+        repository: { id: "gitlab", provider: "gitlab", projectId: 5 },
+      }]]),
+    } as never);
+    const publisher = new Publisher({
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {} as never,
+      providers: { get: () => provider } as never,
+      worktrees: {
+        pushRejectedBeforeUpdate: vi.fn(async () => false),
+        repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
+      } as never,
+    });
+
+    await store.transaction(tx => publisher.reconcileSettled(tx, original.job!));
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT candidate_sha, pushed_sha, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [original.id]);
+    expect(publication).toEqual({
+      candidate_sha: shaA, pushed_sha: null, dispatching: "push", outcome: "conflict",
+    });
+    const { rows: [job] } = await pool.query(
+      "SELECT state, reason_code FROM autoworker.jobs WHERE id = $1", [original.id],
+    );
+    expect(job).toEqual({ state: "needs_attention", reason_code: "PENDING_BRANCH_OWNERSHIP_CONFLICT" });
+    expect(await store.transaction(tx =>
+      findPendingBotBranch(tx, original.job!.repositoryKey, branch))).toMatchObject({
+      workItemIid: 999, confirmedSha: shaB,
+    });
+    const unrelated = await createJob({ state: "waiting", itemIid: 113 });
+    await expect(store.transaction(tx => store.claimRun(tx, unrelated.id))).resolves.toBeNull();
+  });
+
+  it("retains ownership when draft creation is rejected or the job is cancelled", async () => {
+    const original = await createJob({ state: "cancelled", terminal: true, itemIid: 103 });
+    const branch = botBranch(original.job!);
+    await insertPushIntent(original.id, branch, null);
+    await pool.query(`
+      UPDATE autoworker.publications SET pushed_sha = $2, outcome = 'abandoned'
+      WHERE job_id = $1
+    `, [original.id, shaA]);
+    const job = await store.getJob(original.id);
+    if (!job) throw new Error("Missing test job.");
+
+    await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
+
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch))).toMatchObject({
+      confirmedSha: shaA,
+      confirmedJobId: original.id,
+    });
+  });
+
+  it("retires ownership after a matching draft link, and preserves it on head or link conflict", async () => {
+    const original = await createJob({ state: "publishing", attempt: true, itemIid: 104 });
+    const branch = botBranch(original.job!);
+    createdLinkBranches.push(branch);
+    await insertPushIntent(original.id, branch, "draft");
+    await pool.query("UPDATE autoworker.publications SET pushed_sha = $2 WHERE job_id = $1", [original.id, shaA]);
+    const job = await store.getJob(original.id);
+    if (!job) throw new Error("Missing test job.");
+    await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
+
+    await store.transaction(tx => recordEffect(tx, job, {
+      kind: "draft", branch, iid: 10, url: "https://gitlab.example.com/project/-/merge_requests/10",
+      headSha: shaA, expectedSha: shaA,
+    }));
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch))).toBeNull();
+
+    const second = await createJob({ state: "publishing", attempt: true, itemIid: 105 });
+    const secondBranch = botBranch(second.job!);
+    createdLinkBranches.push(secondBranch);
+    await insertPushIntent(second.id, secondBranch, "draft");
+    await pool.query("UPDATE autoworker.publications SET pushed_sha = $2 WHERE job_id = $1", [second.id, shaA]);
+    const secondJob = await store.getJob(second.id);
+    if (!secondJob) throw new Error("Missing second test job.");
+    await store.transaction(tx => recordPendingBotBranch(tx, secondJob, secondBranch, "main", shaA, null));
+    const conflicting = await createJob({ state: "publishing", attempt: true, itemIid: 106 });
+    await pool.query(`
+      INSERT INTO autoworker.work_links
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         review_iid, implementation_binding_id)
+      VALUES ('gitlab:https://gitlab.example.com:5', $1, 'gitlab',
+        'gitlab:https://gitlab.example.com:5', 99, 99, 'implement')
+    `, [secondBranch]);
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha, dispatching)
+      VALUES ($1, $2, 'main', $3, $3, 'draft')
+    `, [conflicting.id, secondBranch, shaA]);
+    const conflictingJob = await store.getJob(conflicting.id);
+    if (!conflictingJob) throw new Error("Missing conflicting test job.");
+    await store.transaction(tx => recordEffect(tx, conflictingJob, {
+      kind: "draft", branch: secondBranch, iid: 11, url: "https://gitlab.example.com/project/-/merge_requests/11",
+      headSha: shaA, expectedSha: shaA,
+    }));
+    expect(await store.transaction(tx => findPendingBotBranch(tx, secondJob.repositoryKey, secondBranch)))
+      .toMatchObject({ confirmedSha: shaA });
+    const { rows: [conflictSteps] } = await pool.query(
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [conflicting.id],
+    );
+    expect(conflictSteps.completed_steps).toContain("work_link_conflict");
+
+    const changedHead = await createJob({ state: "publishing", attempt: true, itemIid: 107 });
+    const changedBranch = botBranch(changedHead.job!);
+    await insertPushIntent(changedHead.id, changedBranch, "draft");
+    await pool.query("UPDATE autoworker.publications SET pushed_sha = $2 WHERE job_id = $1", [changedHead.id, shaA]);
+    await store.transaction(tx => recordPendingBotBranch(tx, changedHead.job!, changedBranch, "main", shaA, null));
+    await store.transaction(tx => recordEffect(tx, changedHead.job!, {
+      kind: "draft", branch: changedBranch, iid: 12, headSha: shaB, expectedSha: shaA,
+    }));
+    expect(await store.transaction(tx => findPendingBotBranch(tx, changedHead.job!.repositoryKey, changedBranch)))
+      .toMatchObject({ confirmedSha: shaA });
+    const { rows: [headConflictSteps] } = await pool.query(
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [changedHead.id],
+    );
+    expect(headConflictSteps.completed_steps).toContain("draft_head_conflict");
+  });
+
+  it("keeps the original implementation binding when a follow-up confirms the linked draft", async () => {
+    const followUp = await createJob({
+      action: "follow_up",
+      bindingId: "feedback",
+      state: "publishing",
+      attempt: true,
+      itemIid: 114,
+    });
+    const branch = botBranch(followUp.job!);
+    createdLinkBranches.push(branch);
+    await pool.query("UPDATE autoworker.jobs SET review_iid = 17 WHERE id = $1", [followUp.id]);
+    await pool.query(`
+      INSERT INTO autoworker.work_links
+        (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
+         review_iid, review_url, implementation_binding_id)
+      VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', 114,
+        17, 'https://gitlab.example.com/project/-/merge_requests/17', 'implement')
+    `, [followUp.job!.repositoryKey, branch]);
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha, dispatching)
+      VALUES ($1, $2, 'main', $3, $4, $4, 'draft')
+    `, [followUp.id, branch, shaA, shaB]);
+    const job = await store.getJob(followUp.id);
+    if (!job) throw new Error("Missing follow-up job.");
+
+    await store.transaction(tx => recordEffect(tx, job, {
+      kind: "draft",
+      branch,
+      iid: 17,
+      url: "https://gitlab.example.com/project/-/merge_requests/17",
+      headSha: shaB,
+      expectedSha: shaB,
+    }));
+
+    const { rows: [link] } = await pool.query(`
+      SELECT review_iid, implementation_binding_id FROM autoworker.work_links
+      WHERE repository_key = $1 AND bot_branch = $2
+    `, [job.repositoryKey, branch]);
+    expect(link).toEqual({ review_iid: "17", implementation_binding_id: "implement" });
+    const { rows: [state] } = await pool.query(
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [followUp.id],
+    );
+    expect(state.completed_steps).toContain("draft_created");
+    expect(state.completed_steps).not.toContain("work_link_conflict");
+  });
+});

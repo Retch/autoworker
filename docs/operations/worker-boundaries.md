@@ -137,6 +137,60 @@ pinned package are pending runtime verification.
   and worker check the current note author and body; edited notes do not grant
   consent. Replies use the original discussion when available.
 
+## Confirmed bot branches awaiting a draft MR
+
+- Migration 005 adds `autoworker.pending_bot_branches`, independent of job and
+  publication retention. It records the canonical target repository and bot
+  branch, work-item source/project/IID, implementation binding, the approval
+  generation that confirmed the push, target branch, confirmed head SHA, and
+  the confirming job ID/time. The audit job and approval IDs have no cascading
+  foreign keys; deleting an expired job or its publication does not erase the
+  branch owner.
+- A confirmed first push creates the owner row in the same transaction that
+  records `pushed_sha` and the `pushed` step. A later confirmed push advances
+  that row only when the owner is unchanged and the stored head equals the
+  publication's expected old SHA. A retry of the same confirmed effect is
+  idempotent. Conflicting owners or unexpected old SHAs are not overwritten;
+  the submitted publication remains fenced for operator reconciliation.
+- Only a newly claimed implementation job can adopt an unlinked pending
+  branch. The current binding, work-item identity, target repository, and
+  approval generation must match the recorded owner. Its approval must be
+  independent of the generation recorded with the previous push; normal queue
+  delay, live-label checks, current binding checks, and queue-claim checks still
+  apply. A cancelled job is terminal and is never resumed as the adopter.
+- Existing `work_links` take precedence, so follow-up work remains on its
+  already linked review. For an unlinked owner, the worker verifies the
+  repository's current default target, the exact confirmed remote head, and
+  any open bot MR's project, author, source branch, target, state, and head. It
+  fetches the bot branch and checks the fetched SHA and remote head again before
+  making a fresh worktree from that SHA. Provider outages remain retryable;
+  a missing branch, changed head, changed target, owner mismatch, or unresolved
+  submission stops adoption.
+- The new job uses its accepted configuration, profile, skills, credentials,
+  and work-item context. A candidate must have the verified pending SHA as its
+  parent. Publication uses the existing ordinary non-forced push and exact
+  old-OID hook. A no-change adoption still runs the current configured check
+  against the confirmed commit; a failed check prevents draft creation. A
+  successful draft is linked only when its head equals the recorded push. The
+  work link and matching-SHA ownership retirement commit together. Head or
+  work-link conflicts keep the pending owner for reconciliation.
+- An unsettled publication intent blocks adoption even if its dispatch marker
+  is clear: the original attempt may still need reconciliation. Ambiguous
+  outcomes and armed dispatches also fence adoption.
+- A cancellation or approval withdrawal blocks new writes. If a push had
+  already been submitted, recovery may observe and durably record that
+  confirmed effect, but it does not create the draft under the cancelled job.
+  A later independently approved job may adopt the branch. An ambiguous
+  publication is never adopted or replayed; its dispatch marker fences the
+  repository until the effect is reconciled or repaired by an authorized
+  operator.
+- Migration 005 backfills only a unique recorded implementation push with a
+  known target, no linked review, and no unresolved dispatch. It does not infer
+  ownership from branch names or timestamps. If history is missing, duplicated,
+  ambiguous, or lacks a confirmed push/target, do not manufacture a pending
+  owner. Inspect the authoritative GitLab branch and MR state and resolve it
+  manually; never reset or delete unexpected remote state.
+
 ## Internal GitLab notes
 
 - At ingress, inspect note-level `object_attributes.internal` and the legacy
@@ -162,8 +216,8 @@ pinned package are pending runtime verification.
 
 ## CLI and deployment handoff
 
-- The migration owner applies `migrateRuntime`, including migrations 003 and
-  004, and configures the pg-boss queues before registering consumers.
+- The migration owner applies `migrateRuntime`, including migrations 003–005,
+  and configures the pg-boss queues before registering consumers.
   Register `createEventHandler` with `registerEventConsumer`, along with
   `registerFailedEventConsumer`. The dispatcher needs provider read access
   for approval and comment verification.

@@ -2,7 +2,7 @@ import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import {
   armEffect, clearEffect, finishJob, finishRejectedEffect, inAttempt, readPublication, recordEffect,
-  type Effect, type ObservedEffect, type PublicationRecord, type TerminalState,
+  PendingBotBranchConflict, type Effect, type ObservedEffect, type PublicationRecord, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
 import { ProviderWriteRejected, type DispatchWrite, type Review } from "../providers/contracts.js";
@@ -151,6 +151,10 @@ export class Publisher {
     }
     if (publication.replyMarker) await this.readReply(binding, job);
     const preflight = async () => {
+      if (!reviewIid && job.action === "implement" &&
+          (await provider.repositoryAccess(source)).defaultBranch !== target) {
+        throw new JobBlocked("PENDING_BRANCH_TARGET_CHANGED");
+      }
       if (job.noteId) await loadAuthorizedComment(job, binding, this.deps.providers);
       if (reviewIid) await this.checkedReview(binding, reviewIid, branch, target, expectedSha ?? undefined);
       else if (await provider.findOpenReviewByBranch(source, branch, target)) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
@@ -173,9 +177,16 @@ export class Publisher {
       title: `Implement work item #${job.workItemIid}`,
       description: `Autoworker implementation for work item ${job.workItemIid} in project ${binding.workItems.projectId}.`,
     }, this.dispatch(attempt, "draft", async () => {
+      if ((await provider.repositoryAccess(source)).defaultBranch !== target) {
+        throw new JobBlocked("PENDING_BRANCH_TARGET_CHANGED");
+      }
       if (await provider.findOpenReviewByBranch(source, branch, target)) throw new JobBlocked("REVIEW_ALREADY_EXISTS");
       if (await remoteHead(cache, credential, branch) !== pushedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
     }));
+    if (!isBotReview(binding, review, branch) || review.targetBranch !== target || review.state !== "opened" ||
+        review.headSha !== pushedSha) {
+      throw new JobBlocked("DRAFT_HEAD_CHANGED");
+    }
     await this.record(attempt, this.draftEffect(branch, review, pushedSha));
   }
 
@@ -254,7 +265,7 @@ export class Publisher {
         continue;
       }
       if (job.state === "cancel_requested") return this.finish(attempt, "cancelled", "RUN_CANCELLED", "confirmed");
-      const needPush = publication.candidateSha && !publication.pushedSha;
+      const needPush = publication.candidateSha && publication.candidateSha !== publication.pushedSha;
       const needDraft = publication.pushedSha && !publication.reviewIid;
       const needReply = publication.replyMarker && !publication.replyNoteId;
       if (!needPush && !needDraft && !needReply) {
@@ -275,6 +286,12 @@ export class Publisher {
           await this.reply(attempt, job, binding, publication);
         }
       } catch (error) {
+        if (error instanceof PendingBotBranchConflict) {
+          // Keep the armed marker: the provider effect is confirmed, but its
+          // durable branch ownership could not be advanced without overwriting
+          // conflicting history. Operator reconciliation must resolve the fence.
+          return this.finish(attempt, "needs_attention", error.code, "conflict");
+        }
         if (error instanceof ProviderWriteRejected) {
           const submittedEffect = this.submittedRejections.get(error);
           if (selectedEffect && selectedEffect === submittedEffect && selectedEffect !== "push") {
@@ -325,7 +342,15 @@ export class Publisher {
         await finishJob(tx, job, "needs_attention", reason, "ambiguous");
         return;
       }
-      await recordEffect(tx, job, observed);
+      try {
+        await recordEffect(tx, job, observed);
+      } catch (error) {
+        if (!(error instanceof PendingBotBranchConflict)) throw error;
+        // The preflight in recordEffect runs before publication mutation, so the
+        // confirmed write remains as an armed, fenced observation for repair.
+        await finishJob(tx, job, "needs_attention", error.code, "conflict");
+        return;
+      }
     }
     const conflict = publicationConflict(await this.deps.store.getJob(job.id, tx) ?? job);
     if (conflict) {
@@ -334,8 +359,9 @@ export class Publisher {
     }
     const confirmed = await readPublication(tx, job.id);
     if (!confirmed) throw new Error("The publication was lost during reconciliation.");
-    const complete = (!confirmed.candidateSha || (confirmed.pushedSha && confirmed.reviewIid)) &&
-      (!confirmed.replyMarker || confirmed.replyNoteId);
+    const complete = (!confirmed.candidateSha || confirmed.candidateSha === confirmed.pushedSha) &&
+       (!confirmed.pushedSha || confirmed.reviewIid) &&
+       (!confirmed.replyMarker || confirmed.replyNoteId);
     if (job.state === "cancel_requested" || complete) {
       await finishJob(tx, job, "succeeded", "PUBLICATION_COMPLETE", "confirmed");
     } else {

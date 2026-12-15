@@ -7,6 +7,7 @@ const migrations = [
   { version: 2, file: new URL("../../db/migrations/002_approval_fences.sql", import.meta.url) },
   { version: 3, file: new URL("../../db/migrations/003_publication_recovery.sql", import.meta.url) },
   { version: 4, file: new URL("../../db/migrations/004_comment_jobs.sql", import.meta.url) },
+  { version: 5, file: new URL("../../db/migrations/005_pending_bot_branches.sql", import.meta.url) },
 ];
 
 export async function assertRuntimeMigrations(pool: Pool): Promise<void> {

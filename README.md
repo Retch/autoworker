@@ -8,6 +8,7 @@ flowchart LR
     D --> Q["Job queue (pg-boss)"]
     Q --> W["Worker"]
     W -->|ACP| A["OpenCode"]
+    W <-->|Confirmed branch ownership| DB["Runtime database"]
     W -->|Draft MR| GL
 ```
 
@@ -18,6 +19,11 @@ See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for con
 Autoworker V1 routes authorized GitLab issue and review events to a single
 OpenCode ACP worker. Changes go to a bot branch and draft merge request for
 human review.
+
+If a bot push is confirmed but draft merge request creation has not completed,
+Autoworker retains the confirmed branch identity. A newly approved implementation
+may continue from that branch after verifying its ownership and exact remote
+head. Autoworker never automatically overwrites an unexpected branch state.
 
 **Label routing.** A label membership filter describes required current state.
 It does not make unrelated label changes implementation triggers. For example,

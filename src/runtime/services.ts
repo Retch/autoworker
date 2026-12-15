@@ -57,6 +57,7 @@ async function grantWorkerAccess(pool: Pool): Promise<void> {
       GRANT INSERT ON autoworker.worker_volume TO autoworker_worker;
       GRANT INSERT, UPDATE ON autoworker.approval_withdrawals, autoworker.publications,
         autoworker.work_links TO autoworker_worker;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON autoworker.pending_bot_branches TO autoworker_worker;
       GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA pgboss TO autoworker_worker;
       GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA pgboss TO autoworker_worker;
       GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pgboss TO autoworker_worker;

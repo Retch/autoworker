@@ -172,7 +172,7 @@ const jobColumns = `
   check_result AS "checkResult", created_at AS "createdAt", terminal_at AS "terminalAt"
 `;
 
-function providerId(text: string): number {
+export function providerId(text: string): number {
   const value = Number(text);
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Invalid stored provider ID.");
   return value;

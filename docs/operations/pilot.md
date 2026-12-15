@@ -157,8 +157,14 @@ lingering if your host policy permits it. The shipped units start on demand.
 ### Readiness and startup ownership
 
 Dispatcher retries the database connection, applies runtime migrations
-001–004 and pg-boss migrations, configures the event/dead-letter/run queues and
-grants worker access. It reconciles pending inbox deliveries and registers
+001–005 and pg-boss migrations, configures the event/dead-letter/run queues and
+grants worker access, including access to the pending bot-branch ownership
+table. Migration 005 retains branch identity independently of job and
+publication history. It backfills only unique, confirmed implementation pushes
+with a known target, no linked review, and no unresolved dispatch. It does not
+infer ownership from branch names or timestamps. A recorded push in an intent
+publication may be backfilled; adoption remains fenced until that publication
+is settled. It reconciles pending inbox deliveries and registers
 both event consumers before binding HTTP. `GET /readyz` on `127.0.0.1:8080`
 probes the runtime migrations and queue configuration. Readiness can be
 healthy before first config activation; webhook POSTs then return
@@ -258,6 +264,49 @@ attention rather than being reported as a complete publication. Unknown
 responses remain ambiguous and keep the repository fenced. Never clear an
 unresolved marker without checking the authoritative GitLab branch, MR, or
 reply state and using an authorized administrative repair.
+
+### Recover a confirmed branch without a draft MR
+
+A confirmed bot push can remain without a draft MR after a definitive draft
+rejection or cancellation. Autoworker retains its repository, branch, work-item,
+implementation-binding, target, approval-generation, confirmed-SHA, and audit
+job identity. A newly approved implementation may continue only after the
+normal approval delay and live checks succeed, the pending owner matches the
+new job, and GitLab still reports the exact confirmed branch head and recorded
+default target.
+
+- `PENDING_BRANCH_MISSING` means the recorded bot branch is absent. Do not
+  recreate it from a name or old checkout.
+- `REMOTE_BRANCH_CHANGED` means the remote head no longer equals the confirmed
+  head. Preserve the remote commit and investigate; Autoworker will not reset,
+  delete, or force-push over it.
+- `PENDING_BRANCH_TARGET_CHANGED` means the repository's current default target
+  no longer matches the recorded target. Resolve the target transition
+  explicitly before any continuation.
+- `PENDING_BRANCH_OWNERSHIP_CONFLICT` means stored ownership or an existing
+  merge request does not match the repository, work item, implementation
+  binding, author, source branch, target, or exact head.
+- `PENDING_BRANCH_PUBLICATION_UNRESOLVED` means an earlier publication is still
+  unsettled, including an intent with no armed dispatch or an ambiguous write.
+  Reconcile its authoritative remote effect before allowing any new job to
+  adopt or write to that repository.
+
+For these outcomes, inspect `jobs get <id>`, the durable publication and
+completed-step details, and the authoritative GitLab branch/MR. A linked
+`work_links` review continues through the normal follow-up path and is not
+treated as an unlinked pending branch. A no-change adoption still runs the
+current configured check against the confirmed commit; a failed check blocks
+draft creation. Cancellation and approval withdrawal stop new writes, while an
+already submitted push may still be observed and recorded.
+
+If migration 005 could not backfill an old push because job history was
+expired, ownership was duplicated, target history was absent, or a dispatch
+was unresolved, do not infer ownership from the branch name or the newest
+timestamp. Verify the source item, repository, implementation binding,
+independent approval, target, and exact GitLab head from authoritative records.
+If any part cannot be proved, leave the branch untouched and use the project's
+manual review process; do not delete pending records or clear an ambiguity
+marker merely to unblock the queue.
 
 Run `doctor` as an explicit operator diagnostic in a fresh worker-image
 container on the same networks. Give it only scratch runtime storage and the
