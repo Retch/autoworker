@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig, repositoryKey, type ResolvedBinding } from "../../src/config/resolve.js";
 import type { SourceConfig } from "../../src/config/schema.js";
 import {
+  botBranch,
   type PublicationRecord,
 } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
@@ -9,6 +10,7 @@ import { ProviderWriteRejected } from "../../src/providers/contracts.js";
 import type { Review, ThreadNote } from "../../src/providers/contracts.js";
 import { GitLabHttpError } from "../../src/providers/gitlab/client.js";
 import { Publisher } from "../../src/worker/publish.js";
+import { pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { commentDigest } from "../../src/workflows/review.js";
 
 vi.mock("../../src/config/resolve.js", async importOriginal => {
@@ -31,6 +33,7 @@ const source = {
 } as SourceConfig;
 const key = repositoryKey(source);
 const sha = "a".repeat(40);
+const candidateSha = "b".repeat(40);
 const branch = "autoworker/project/2";
 const review: Review = {
   ref: { sourceId: source.id, projectId: 5, kind: "review", iid: 13 },
@@ -147,9 +150,19 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
       if (sql.includes("outcome = 'abandoned'")) state.publication.outcome = "abandoned";
       return { rows: [{ job_id: state.job.id }] };
     }
+    if (sql.includes("SET dispatching = NULL") && !sql.includes("pushed_sha = COALESCE")) {
+      if (state.publication.dispatching === values[1]) state.publication.dispatching = null;
+      return { rows: [] };
+    }
     if (sql.includes("SET outcome = $2")) {
       state.publication.outcome = values[1] as PublicationRecord["outcome"];
       return { rows: [{ job_id: state.job.id }] };
+    }
+    if (sql.includes("INSERT INTO autoworker.work_links")) {
+      return { rows: [{ review_iid: values[5] }] };
+    }
+    if (sql.includes("INSERT INTO autoworker.pending_bot_branches")) {
+      return { rows: [{ repository_key: key }] };
     }
     if (sql.includes("SET state = $3")) {
       if (state.failJobSettlement) throw new Error("injected terminal job update failure");
@@ -193,6 +206,9 @@ function providerHarness(options: {
   rejectBeforeDispatch?: boolean;
   observationError?: Error;
   observedReply?: ThreadNote;
+  observedDraft?: Review;
+  draftReview?: Review;
+  observedReview?: Review;
   onReject?: () => void;
 }): { provider: Record<string, ReturnType<typeof vi.fn>>; guardedDispatch: ReturnType<typeof vi.fn> } {
   const originalNote: ThreadNote = {
@@ -221,14 +237,14 @@ function providerHarness(options: {
       defaultBranch: "main",
       credential: { remoteUrl: "https://gitlab.example.com/project.git", username: "bot", password: "secret" },
     })),
-    findOpenReviewByBranch: vi.fn(async () => null),
-    loadReview: vi.fn(async () => review),
+    findOpenReviewByBranch: vi.fn(async () => options.observedDraft ?? null),
+    loadReview: vi.fn(async () => options.observedReview ?? review),
     createDraftReview: vi.fn(async (_source: SourceConfig, _draft: unknown, dispatch: <T>(begin: () => Promise<T>) => Promise<T>) => {
       if (options.rejectBeforeDispatch && options.writeError) throw options.writeError;
       return dispatch(async () => {
         if (options.writeError) options.onReject?.();
         if (options.writeError) throw options.writeError;
-        return review;
+        return options.draftReview ?? review;
       });
     }),
     findOrReplyToThread: vi.fn(async (_source: SourceConfig, _ref: unknown, operation: {
@@ -273,22 +289,140 @@ function makePublisher(options: {
   });
   const providers = { get: () => harness.provider };
   vi.mocked(resolveConfig).mockReturnValue({ bindings: new Map([[binding.binding.id, binding]]) } as never);
+  const worktrees = {
+    readReply: vi.fn(async () => "A reply."),
+    repositoryDirectory: vi.fn(async () => "/tmp/publication-rejection-test"),
+    candidateAvailable: vi.fn(async () => true),
+    pushRejectedBeforeUpdate: vi.fn(async () => false),
+    pushRejectionPath: vi.fn(() => "/tmp/publication-rejection-test/push-rejected"),
+  };
   const publisher = new Publisher({
     store: databaseFixture.store as never,
     config: { loadConfig: vi.fn(async () => ({})) } as never,
     control: { guardedDispatch: harness.guardedDispatch } as never,
     providers: providers as never,
-    worktrees: {
-      readReply: vi.fn(async () => "A reply."),
-      repositoryDirectory: vi.fn(async () => "/tmp/publication-rejection-test"),
-    } as never,
+    worktrees: worktrees as never,
   });
-  return { ...databaseFixture, provider: harness.provider, publisher, guardedDispatch: harness.guardedDispatch };
+  return {
+    ...databaseFixture, provider: harness.provider, publisher, guardedDispatch: harness.guardedDispatch, worktrees,
+  };
 }
 
 describe("publication rejection settlement", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it.each([
+    { name: "success", outcome: "confirmed", observedSha: candidateSha, losesResponse: false },
+    { name: "lost response with the push observed remotely", outcome: "confirmed", observedSha: candidateSha, losesResponse: true },
+    { name: "uncertain response with no observed push", outcome: "ambiguous", observedSha: null, losesResponse: true },
+  ] as const)("reconciles a push: $name without replaying an uncertain write", async scenario => {
+    const pushBranch = botBranch(job({
+      action: "implement",
+      approvalId: "00000000-0000-4000-8000-000000000003",
+      workItemProjectKey: key,
+      workItemIid: 2,
+    }));
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "implement",
+        approvalId: "00000000-0000-4000-8000-000000000003",
+        reviewIid: null,
+        commentSubject: null,
+        noteId: null,
+        commentActorId: null,
+        commentBodySha: null,
+        completedSteps: [],
+        workItemProjectKey: key,
+        workItemIid: 2,
+      }),
+      initialPublication: publication({
+        branch: pushBranch,
+        expectedSha: null,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+      }),
+      providerOptions: {
+        writeEffect: "draft",
+        draftReview: { ...review, sourceBranch: pushBranch, headSha: candidateSha },
+      },
+    });
+    const beginPush = vi.fn(async () => {
+      if (scenario.losesResponse) throw new Error("push response was lost");
+    });
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(beginPush));
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValueOnce(null).mockResolvedValue(scenario.observedSha);
+
+    const result = await fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false);
+
+    expect(result).toBe(scenario.outcome === "confirmed" ? "succeeded" : "needs_attention");
+    expect(beginPush).toHaveBeenCalledOnce();
+    expect(pushCandidate).toHaveBeenCalledOnce();
+    if (scenario.outcome === "confirmed") {
+      expect(fixture.state.publication).toMatchObject({
+        candidateSha,
+        pushedSha: candidateSha,
+        reviewIid: review.ref.iid,
+        outcome: "confirmed",
+        dispatching: null,
+      });
+      expect(fixture.provider.createDraftReview).toHaveBeenCalledOnce();
+    } else {
+      expect(fixture.state.job.reasonCode).toBe("PUSH_NOT_CONFIRMED");
+      expect(fixture.state.publication).toMatchObject({
+        candidateSha,
+        pushedSha: null,
+        outcome: "ambiguous",
+        dispatching: "push",
+      });
+      expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+    }
+  });
+
+  it("settles a trusted pre-push rejection as a remote-head conflict without creating a draft", async () => {
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "implement",
+        reviewIid: null,
+        commentSubject: null,
+        noteId: null,
+        commentActorId: null,
+        commentBodySha: null,
+        completedSteps: [],
+      }),
+      initialPublication: publication({
+        expectedSha: null,
+        candidateSha,
+        pushedSha: null,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    const beginPush = vi.fn(async () => { throw new Error("pre-push rejected the stale remote head"); });
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(beginPush));
+    vi.mocked(remoteHead).mockReset();
+    vi.mocked(remoteHead).mockResolvedValueOnce(sha).mockResolvedValue(sha);
+    fixture.worktrees.pushRejectedBeforeUpdate.mockResolvedValue(true);
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("needs_attention");
+
+    expect(fixture.state.job.reasonCode).toBe("REMOTE_BRANCH_CHANGED");
+    expect(fixture.state.publication).toMatchObject({ dispatching: null, outcome: "conflict", pushedSha: null });
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
   });
 
   it("fails and abandons a rejected reply when the job has no prior effects", async () => {
@@ -316,8 +450,44 @@ describe("publication rejection settlement", () => {
     expect(fixture.guardedDispatch).toHaveBeenCalledTimes(1);
   });
 
+  it("publishes a follow-up reply on the original review discussion after validating the same MR head", async () => {
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "follow_up",
+        reviewIid: review.ref.iid,
+        commentSubject: "review",
+        noteId: 77,
+        commentActorId: 17,
+        commentBodySha: commentDigest("Please update this."),
+      }),
+      initialPublication: publication({
+        pushedSha: sha,
+        reviewIid: review.ref.iid,
+        replyMarker: "reply:original-review-note",
+      }),
+      providerOptions: { writeEffect: "reply" },
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("succeeded");
+
+    expect(fixture.provider.loadReview).toHaveBeenCalledWith(source, review.ref);
+    expect(fixture.provider.findOrReplyToThread).toHaveBeenCalledWith(
+      source,
+      { subject: review.ref, noteId: 77 },
+      expect.objectContaining({ kind: "reply", marker: "reply:original-review-note" }),
+    );
+    expect(fixture.state.publication).toMatchObject({
+      reviewIid: review.ref.iid,
+      pushedSha: sha,
+      replyNoteId: 88,
+      outcome: "confirmed",
+    });
+  });
+
   it.each(["draft", "reply"] as const)("marks rejected %s for a pushed change as needs_attention", async effect => {
     const draft = effect === "draft";
+    const submitted = vi.fn();
     const fixture = makePublisher({
       initialJob: draft ? job({
         action: "implement",
@@ -330,7 +500,7 @@ describe("publication rejection settlement", () => {
       }) : job(),
       initialPublication: publication(draft
         ? {
-          candidateSha: "b".repeat(40),
+          candidateSha: sha,
           pushedSha: sha,
           reviewIid: null,
           reviewUrl: null,
@@ -349,12 +519,15 @@ describe("publication rejection settlement", () => {
       providerOptions: {
         writeEffect: effect,
         writeError: new ProviderWriteRejected("AUTHORIZATION_REJECTED"),
+        onReject: submitted,
       },
     });
 
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+    expect(submitted).toHaveBeenCalledOnce();
     expect(fixture.state.job).toMatchObject({
       state: "needs_attention",
       reasonCode: "PROVIDER_AUTHORIZATION_REJECTED",
@@ -371,7 +544,7 @@ describe("publication rejection settlement", () => {
         branch,
         target: "main",
         expectedSha: sha,
-        candidateSha: "b".repeat(40),
+        candidateSha: sha,
         pushedSha: sha,
         reviewIid: null,
         reviewUrl: null,
@@ -404,6 +577,7 @@ describe("publication rejection settlement", () => {
 
   it.each(["draft", "reply"] as const)("keeps an ambiguous %s fenced for reconciliation", async effect => {
     const draft = effect === "draft";
+    const submitted = vi.fn();
     const fixture = makePublisher({
       initialJob: draft ? job({
         action: "implement",
@@ -415,17 +589,20 @@ describe("publication rejection settlement", () => {
         commentBodySha: null,
       }) : job(),
       initialPublication: publication(draft
-        ? { candidateSha: "b".repeat(40), pushedSha: sha, reviewIid: null, replyMarker: null }
+        ? { candidateSha: sha, pushedSha: sha, reviewIid: null, replyMarker: null }
         : { pushedSha: null, reviewIid: null, reviewUrl: null, replyMarker: "reply:ambiguous" }),
       providerOptions: {
         writeEffect: effect,
         writeError: new GitLabHttpError(502, "POST"),
+        onReject: submitted,
       },
     });
 
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+    expect(submitted).toHaveBeenCalledOnce();
     expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "PUBLICATION_RESULT_UNKNOWN" });
     expect(fixture.state.publication).toMatchObject({ outcome: "ambiguous", dispatching: effect });
     expect(fixture.guardedDispatch).toHaveBeenCalledTimes(1);
@@ -435,6 +612,111 @@ describe("publication rejection settlement", () => {
       expect(fixture.provider.findOrReplyToThread.mock.calls.filter(([, , operation]) =>
         (operation as { kind: string }).kind === "reply")).toHaveLength(1);
     }
+  });
+
+  it("reconciles an observed draft after a lost response without submitting a duplicate", async () => {
+    const fixture = makePublisher({
+      initialPublication: publication({
+        candidateSha: sha,
+        pushedSha: sha,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        replyNoteId: null,
+        dispatching: "draft",
+        outcome: "ambiguous",
+      }),
+      providerOptions: { writeEffect: "draft", observedDraft: review },
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("succeeded");
+
+    expect(fixture.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch, "main");
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+    expect(fixture.state.publication).toMatchObject({
+      pushedSha: sha,
+      reviewIid: review.ref.iid,
+      reviewUrl: review.url ?? null,
+      reviewHeadSha: sha,
+      dispatching: null,
+      outcome: "confirmed",
+    });
+  });
+
+  it("stops a follow-up push when the linked MR closed after checkout", async () => {
+    const beginPush = vi.fn(async () => undefined);
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(beginPush));
+    const closedReview = { ...review, state: "closed" as const };
+    const fixture = makePublisher({
+      initialJob: job({
+        action: "follow_up",
+        reviewIid: review.ref.iid,
+        commentSubject: "review",
+        noteId: 77,
+        commentActorId: 17,
+        commentBodySha: commentDigest("Please update this."),
+      }),
+      initialPublication: publication({
+        candidateSha: "b".repeat(40),
+        pushedSha: null,
+        reviewIid: review.ref.iid,
+        replyMarker: "reply:closed-review",
+      }),
+      providerOptions: { writeEffect: "reply", observedReview: closedReview },
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("needs_attention");
+
+    expect(fixture.provider.loadReview).toHaveBeenCalledWith(source, review.ref);
+    expect(fixture.state.job.reasonCode).toBe("REVIEW_CHANGED_OR_CLOSED");
+    expect(fixture.provider.findOrReplyToThread).toHaveBeenCalledWith(
+      source,
+      { subject: review.ref, noteId: 77 },
+      expect.objectContaining({ kind: "load" }),
+    );
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+    expect(pushCandidate).toHaveBeenCalledOnce();
+    expect(beginPush).not.toHaveBeenCalled();
+  });
+
+  it("reports a confirmed push after cancellation without creating its draft", async () => {
+    const fixture = makePublisher({
+      initialJob: job({
+        state: "cancel_requested",
+        reasonCode: "APPROVAL_LABEL_REMOVED",
+        completedSteps: ["pushed"],
+      }),
+      initialPublication: publication({
+        candidateSha: "b".repeat(40),
+        pushedSha: sha,
+        reviewIid: null,
+        reviewUrl: null,
+        reviewHeadSha: null,
+        replyMarker: null,
+        replyNoteId: null,
+      }),
+      providerOptions: { writeEffect: "draft" },
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("cancelled");
+
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+    expect(fixture.state.job).toMatchObject({
+      state: "cancelled",
+      reasonCode: "APPROVAL_LABEL_REMOVED",
+      completedSteps: ["pushed"],
+    });
+    expect(fixture.state.publication).toMatchObject({
+      pushedSha: sha,
+      reviewIid: null,
+      outcome: "confirmed",
+    });
   });
 
   it("does not settle a typed error that did not come from a submitted response", async () => {

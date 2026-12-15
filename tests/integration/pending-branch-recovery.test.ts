@@ -1,13 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { Pool } from "pg";
+import type { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { migrateRuntime } from "../../src/db/migrate.js";
+import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import {
   botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication, recordEffect,
   recordPendingBotBranch, retirePendingBotBranch,
 } from "../../src/db/publication.js";
-import { RuntimeStore, type JobRecord, type RuntimeTransaction } from "../../src/db/store.js";
+import type { JobRecord, RuntimeStore, RuntimeTransaction } from "../../src/db/store.js";
 import { Publisher } from "../../src/worker/publish.js";
 import { pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { resolveConfig } from "../../src/config/resolve.js";
@@ -22,13 +22,14 @@ vi.mock("../../src/config/resolve.js", async importOriginal => {
   return { ...actual, resolveConfig: vi.fn() };
 });
 
-const databaseUrl = process.env.AUTOWORKER_TEST_DATABASE_URL;
-const integration = databaseUrl ? describe : describe.skip;
 const revision = "a".repeat(40);
 const shaA = "b".repeat(40);
 const shaB = "c".repeat(40);
+const testIidBase = 1_000_000 + Number.parseInt(randomUUID().replaceAll("-", "").slice(0, 7), 16);
+let generatedIid = 0;
 
-integration("PostgreSQL pending bot-branch recovery", () => {
+describe("PostgreSQL pending bot-branch recovery", () => {
+  let database: IsolatedTestDatabase;
   let pool: Pool;
   let store: RuntimeStore;
   const createdJobs: string[] = [];
@@ -36,26 +37,29 @@ integration("PostgreSQL pending bot-branch recovery", () => {
   const createdLinkBranches: string[] = [];
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: databaseUrl });
-    await migrateRuntime(pool);
-    store = new RuntimeStore(pool);
+    database = await openIsolatedTestDatabase("pending-branch-recovery");
+    pool = database.pool;
+    store = database.store;
   });
 
   afterAll(async () => {
-    if (createdJobs.length) {
-      await pool.query(`
-        DELETE FROM autoworker.pending_bot_branches
-        WHERE confirmed_job_id = ANY($1::uuid[])
-      `, [createdJobs]);
-      await pool.query(`
-        DELETE FROM autoworker.work_links
-        WHERE repository_key = 'gitlab:https://gitlab.example.com:5'
-          AND bot_branch = ANY($1::text[])
-      `, [createdLinkBranches]);
-      await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
-      await pool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [createdApprovals]);
-    }
-    await pool?.end();
+    if (!database) return;
+    await database.cleanup(async isolatedPool => {
+      if (createdJobs.length) {
+        await isolatedPool.query(`
+          DELETE FROM autoworker.pending_bot_branches
+          WHERE confirmed_job_id = ANY($1::uuid[])
+        `, [createdJobs]);
+        await isolatedPool.query(`
+          DELETE FROM autoworker.work_links
+          WHERE repository_key = 'gitlab:https://gitlab.example.com:5'
+            AND bot_branch = ANY($1::text[])
+        `, [createdLinkBranches]);
+        await isolatedPool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
+        await isolatedPool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [createdApprovals]);
+      }
+    });
+    await database.close();
   });
 
   async function createJob(options: {
@@ -70,7 +74,7 @@ integration("PostgreSQL pending bot-branch recovery", () => {
     const attemptId = randomUUID();
     const approvalId = randomUUID();
     createdApprovals.push(approvalId);
-    const itemIid = options.itemIid ?? 42;
+    const itemIid = testIidBase + (options.itemIid ?? generatedIid++);
     const bindingId = options.bindingId ?? "implement";
     await pool.query(`
       UPDATE autoworker.approval_generations
@@ -153,6 +157,31 @@ integration("PostgreSQL pending bot-branch recovery", () => {
     };
   }
 
+  it("serializes concurrent review jobs for the same target repository", async () => {
+    const first = await createJob({ action: "follow_up", state: "running", attempt: true, itemIid: 123 });
+    const second = await createJob({ action: "follow_up", state: "running", attempt: true, itemIid: 124 });
+    let markFirstEntered!: () => void;
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>(resolve => { markFirstEntered = resolve; });
+    const holdFirst = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const firstLease = store.withRunLease(first.id, async () => {
+      markFirstEntered();
+      await holdFirst;
+      return "first";
+    }, first.job!.repositoryKey);
+    await firstEntered;
+    const secondCallback = vi.fn(async () => "second");
+
+    const secondLease = await store.withRunLease(
+      second.id, secondCallback, second.job!.repositoryKey,
+    );
+    expect(secondLease).toEqual({ acquired: false });
+    expect(secondCallback).not.toHaveBeenCalled();
+
+    releaseFirst();
+    await expect(firstLease).resolves.toEqual({ acquired: true, value: "first" });
+  });
+
   async function insertPushIntent(id: string, branch: string, dispatching: "push" | "draft" | null = "push") {
     await pool.query(`
       INSERT INTO autoworker.publications
@@ -160,6 +189,53 @@ integration("PostgreSQL pending bot-branch recovery", () => {
       VALUES ($1, $2, 'main', NULL, $3, $4)
     `, [id, branch, shaA, dispatching]);
   }
+
+  it("reconciles an MR created before its response was lost without creating a duplicate", async () => {
+    const interrupted = await createJob({ state: "publishing", attempt: true, itemIid: 117 });
+    const branch = botBranch(interrupted.job!);
+    createdLinkBranches.push(branch);
+    const review = botReview(branch, interrupted.job!.workItemIid);
+    await pool.query(`
+      INSERT INTO autoworker.publications
+        (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha,
+         dispatching, outcome)
+      VALUES ($1, $2, 'main', $3, $3, 'draft', 'ambiguous')
+    `, [interrupted.id, branch, shaA]);
+    const provider = {
+      findOpenReviewByBranch: vi.fn(async () => review),
+      createDraftReview: vi.fn(),
+    };
+    vi.mocked(resolveConfig).mockReturnValue({
+      bindings: new Map([["implement", implementationBinding(interrupted.job!.repositoryKey)]]),
+    } as never);
+    const dependencies = {
+      store,
+      config: { loadConfig: vi.fn(async () => ({})) } as never,
+      control: {} as never,
+      providers: { get: () => provider } as never,
+      worktrees: {} as never,
+    };
+
+    await expect(new Publisher(dependencies).resumePublication(interrupted.id, attemptFor(interrupted.job!)))
+      .resolves.toBe("succeeded");
+    await expect(new Publisher(dependencies).resumePublication(interrupted.id, attemptFor(interrupted.job!)))
+      .resolves.toBe("succeeded");
+
+    const { rows: [publication] } = await pool.query(`
+      SELECT pushed_sha, review_iid, review_url, review_head_sha, dispatching, outcome
+      FROM autoworker.publications WHERE job_id = $1
+    `, [interrupted.id]);
+    expect(publication).toEqual({
+      pushed_sha: shaA,
+      review_iid: review.ref.iid,
+      review_url: review.url,
+      review_head_sha: shaA,
+      dispatching: null,
+      outcome: "confirmed",
+    });
+    expect(provider.findOpenReviewByBranch).toHaveBeenCalledTimes(1);
+    expect(provider.createDraftReview).not.toHaveBeenCalled();
+  });
 
   it("registers migration 5 and exposes durable branch ownership independently of job retention", async () => {
     const { rows } = await pool.query("SELECT version FROM autoworker.schema_migrations ORDER BY version");

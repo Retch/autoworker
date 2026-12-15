@@ -9,6 +9,7 @@ import { simulate } from "../../src/cli/simulate.js";
 import { createEventHandler } from "../../src/workflows/events.js";
 import { approvalScope, findApproval, grantApproval, revokeFromAuthenticatedEvent } from "../../src/workflows/approval.js";
 import { routeEvent } from "../../src/workflows/route.js";
+import { resolvedConfig } from "../support/fixtures.js";
 
 const routingMocks = vi.hoisted(() => ({
   createProviderRegistry: vi.fn(),
@@ -72,15 +73,17 @@ function makeBinding(
     enabled?: boolean;
     filters?: EventFilter[];
     priority?: number;
+    repository?: SourceConfig;
   } = {},
 ): ResolvedBinding {
+  const repository = options.repository ?? source;
   const workflow: WorkflowConfig = {
     id,
     events: ["work_item.created", "work_item.updated"],
     filters: options.filters ?? [membershipFilter],
     priority: options.priority ?? 100,
     profile: "pilot",
-    slots: { workItems: source.id, repository: source.id },
+    slots: { workItems: source.id, repository: repository.id },
     approval: { label: "agent:ready" },
     action: { type: "implement" },
   };
@@ -89,24 +92,25 @@ function makeBinding(
     binding: {
       id,
       workflow: workflow.id,
-      slots: { workItems: source.id, repository: source.id },
+      slots: { workItems: source.id, repository: repository.id },
     },
     enabled: options.enabled ?? true,
     workflow,
-    profile: { id: "pilot" } as ResolvedBinding["profile"],
+    profile: {
+      id: "pilot",
+      model: "openai/test-model",
+      instructions: "Use the supplied task context.",
+      permittedActions: ["implement"],
+    },
     workItems: source,
-    repository: source,
-    repositoryKey: repositoryKey(source),
+    repository,
+    repositoryKey: repositoryKey(repository),
     approvalWaitSeconds: 30,
-  } as ResolvedBinding;
+  };
 }
 
 function makeConfig(...bindings: ResolvedBinding[]): ResolvedConfig {
-  return {
-    revision,
-    sources: new Map([[source.id, source]]),
-    bindings: new Map(bindings.map(binding => [binding.binding.id, binding])),
-  } as ResolvedConfig;
+  return resolvedConfig(bindings, { revision });
 }
 
 function issueEvent(
@@ -288,6 +292,9 @@ describe("work-item routing", () => {
     });
     const tx = {
       executeSql: vi.fn(async (sql: string) => {
+        if (sql.includes("clock_timestamp()::text AS")) {
+          return { rows: [{ observedAt: "2026-12-01T10:02:00.000Z" }] };
+        }
         if (sql.includes("SELECT 1 FROM autoworker.deliveries")) return { rows: [{}] };
         if (sql.includes("SELECT id FROM autoworker.approval_generations")) {
           return { rows: [{ id: "active-approval" }] };
@@ -328,6 +335,60 @@ describe("work-item routing", () => {
     );
   });
 
+  it("does not grant a stale approval-label addition when the live item no longer has the label", async () => {
+    const binding = makeBinding();
+    const config = makeConfig(binding);
+    const event = issueEvent("work_item.updated", {
+      workItem: { labels: ["agent:ready"] },
+      changes: { labels: { previous: [], current: ["agent:ready"] } },
+      labelsAdded: ["agent:ready"],
+      occurredAt: "2026-12-01T10:01:00Z",
+    });
+    routingMocks.loadAcceptedEvent.mockResolvedValue({
+      config,
+      normalization: { kind: "event", event },
+    });
+    const executeSql = vi.fn(async (sql: string) => {
+      if (sql.includes("clock_timestamp()::text AS")) {
+        return { rows: [{ observedAt: "2026-12-01T10:02:00.000Z" }] };
+      }
+      if (sql.includes("SELECT 1 FROM autoworker.deliveries d")) return { rows: [{}] };
+      return { rows: [] };
+    });
+    const tx = {
+      executeSql,
+    } as unknown as RuntimeTransaction;
+    const provider = {
+      loadWorkItem: vi.fn(async () => ({
+        ref: event.workItem.ref,
+        state: "open" as const,
+        labels: [],
+        title: "Work item",
+        description: "",
+      })),
+    };
+    const store = {
+      getActiveRevision: vi.fn(async () => revision),
+      insertJob: vi.fn(),
+    };
+    const queue = { enqueueRun: vi.fn() };
+    const handler = createEventHandler({
+      config: {} as ConfigRepository,
+      providers: { get: vi.fn(() => provider) } as never,
+      store: store as never,
+      queue: queue as never,
+    });
+
+    await expect(handler(tx, delivery, new AbortController().signal))
+      .resolves.toEqual({ state: "ignored", reasonCode: "APPROVAL_NOT_LIVE" });
+
+    expect(provider.loadWorkItem).toHaveBeenCalledOnce();
+    expect(store.insertJob).not.toHaveBeenCalled();
+    expect(queue.enqueueRun).not.toHaveBeenCalled();
+    expect(executeSql.mock.calls.some(([sql]) => sql.includes("INSERT INTO autoworker.approval_withdrawals")))
+      .toBe(true);
+  });
+
   it("does not admit an unauthorized actor", async () => {
     const binding = makeBinding();
     const event = issueEvent("work_item.created", {
@@ -355,6 +416,22 @@ describe("work-item routing", () => {
     expect(tx.executeSql).not.toHaveBeenCalled();
     expect(store.insertJob).not.toHaveBeenCalled();
     expect(queue.enqueueRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["the configured bot", issueEvent("work_item.created", {
+      actor: { sourceId: source.id, userId: source.policy.botUserId },
+    })],
+    ["a system event", issueEvent("work_item.created", { system: true })],
+  ] as const)("excludes %s before rule selection", (_label, event) => {
+    expect(routeEvent(makeConfig(makeBinding()), event))
+      .toEqual({ kind: "ignored", reasonCode: "UNAUTHORIZED_ACTOR" });
+  });
+
+  it("does not select a disabled binding", () => {
+    const binding = makeBinding("disabled", { enabled: false });
+    expect(routeEvent(makeConfig(binding), issueEvent("work_item.created")))
+      .toEqual({ kind: "ignored", reasonCode: "NO_MATCHING_RULE" });
   });
 
   it("revokes existing jobs on withdrawal and grants a distinct generation on reapproval", async () => {
@@ -444,6 +521,25 @@ describe("work-item routing", () => {
     expect(routeEvent(makeConfig(lowerId, higherId, higherPriority), event)).toMatchObject({
       kind: "matched",
       binding: { binding: { id: "priority" } },
+    });
+  });
+
+  it("preserves the selected repository target independently from the issue source", () => {
+    const target: SourceConfig = {
+      ...source,
+      id: "target",
+      baseUrl: "https://gitlab-target.example.com",
+      projectId: 99,
+    };
+    const binding = makeBinding("targeted", { repository: target });
+    const decision = routeEvent(makeConfig(binding), issueEvent("work_item.created"));
+
+    expect(decision).toMatchObject({
+      kind: "matched",
+      binding: {
+        workItems: { id: source.id, projectId: source.projectId },
+        repository: { id: target.id, projectId: target.projectId },
+      },
     });
   });
 });

@@ -1,25 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { RuntimeStore, type RuntimeTransaction } from "../../src/db/store.js";
+import type { IsolatedTestDatabase } from "../support/database.js";
+import { openIsolatedTestDatabase } from "../support/database.js";
+import type { RuntimeTransaction } from "../../src/db/store.js";
 import { finishRejectedEffect } from "../../src/db/publication.js";
-import { migrateRuntime } from "../../src/db/migrate.js";
 
-const databaseUrl = process.env.AUTOWORKER_TEST_DATABASE_URL;
-const integration = databaseUrl ? describe : describe.skip;
-
-integration("PostgreSQL publication rejection recovery", () => {
-  let pool: Pool;
-  let store: RuntimeStore;
+describe("PostgreSQL publication rejection recovery", () => {
+  let database: IsolatedTestDatabase;
+  const createdJobs: string[] = [];
 
   beforeAll(async () => {
-    pool = new Pool({ connectionString: databaseUrl });
-    await migrateRuntime(pool);
-    store = new RuntimeStore(pool);
+    database = await openIsolatedTestDatabase("publication-recovery");
   });
 
   afterAll(async () => {
-    await pool?.end();
+    if (!database) return;
+    await database.cleanup(async pool => {
+      if (createdJobs.length) {
+        await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [createdJobs]);
+      }
+    });
+    await database.close();
   });
 
   async function insertJob(repositoryKey: string, publication: {
@@ -29,7 +30,8 @@ integration("PostgreSQL publication rejection recovery", () => {
   }) {
     const id = randomUUID();
     const attemptId = randomUUID();
-    await pool.query(`
+    createdJobs.push(id);
+    await database.pool.query(`
       INSERT INTO autoworker.jobs
         (id, config_revision, binding_id, work_item_source_id, work_item_project_key,
          work_item_iid, repository_source_id, repository_key, review_iid, comment_subject,
@@ -37,7 +39,7 @@ integration("PostgreSQL publication rejection recovery", () => {
       VALUES ($1, $2, 'feedback', 'gitlab', 'project', 1, 'gitlab', $3, 10, 'review',
               11, 'reply', clock_timestamp(), 'publishing', $4)
     `, [id, "a".repeat(40), repositoryKey, attemptId]);
-    await pool.query(`
+    await database.pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha, reply_marker, dispatching, outcome)
       VALUES ($1, 'autoworker/test', 'main', $2, $3, 'reply:test', $4, $5)
@@ -47,7 +49,7 @@ integration("PostgreSQL publication rejection recovery", () => {
   }
 
   function attemptFor(jobId: string, attemptId: string) {
-    const transaction = <T>(action: (tx: RuntimeTransaction) => Promise<T>) => store.transaction(action);
+    const transaction = <T>(action: (tx: RuntimeTransaction) => Promise<T>) => database.transaction(action);
     return {
       jobId,
       attemptId,
@@ -62,7 +64,8 @@ integration("PostgreSQL publication rejection recovery", () => {
     const rejectedRepository = `rejected-${randomUUID()}`;
     const rejected = await insertJob(rejectedRepository, { dispatching: "draft" });
     const unrelatedAfterReject = randomUUID();
-    await pool.query(`
+    createdJobs.push(unrelatedAfterReject);
+    await database.pool.query(`
       INSERT INTO autoworker.jobs
         (id, config_revision, binding_id, work_item_source_id, work_item_project_key,
          work_item_iid, repository_source_id, repository_key, action, not_before, state)
@@ -70,7 +73,7 @@ integration("PostgreSQL publication rejection recovery", () => {
               'reply', clock_timestamp(), 'waiting')
     `, [unrelatedAfterReject, "a".repeat(40), rejectedRepository]);
 
-    await expect(pool.connect().then(async client => {
+    await expect(database.pool.connect().then(async client => {
       try {
         await client.query("BEGIN");
         const tx = {
@@ -79,7 +82,7 @@ integration("PostgreSQL publication rejection recovery", () => {
             return { rows: result.rows as Row[] };
           },
         } as RuntimeTransaction;
-        const claim = await store.claimRun(tx, unrelatedAfterReject);
+        const claim = await database.store.claimRun(tx, unrelatedAfterReject);
         await client.query("ROLLBACK");
         return claim;
       } finally {
@@ -87,38 +90,39 @@ integration("PostgreSQL publication rejection recovery", () => {
       }
     })).resolves.toBeNull();
 
-    await finishRejectedEffect(store, attemptFor(rejected.id, rejected.attemptId), "draft",
+    await finishRejectedEffect(database.store, attemptFor(rejected.id, rejected.attemptId), "draft",
       "PROVIDER_VALIDATION_REJECTED");
-    const { rows: [rejectedJob] } = await pool.query(
+    const { rows: [rejectedJob] } = await database.pool.query(
       "SELECT state, reason_code FROM autoworker.jobs WHERE id = $1", [rejected.id],
     );
-    const { rows: [rejectedPublication] } = await pool.query(
+    const { rows: [rejectedPublication] } = await database.pool.query(
       "SELECT dispatching, outcome FROM autoworker.publications WHERE job_id = $1", [rejected.id],
     );
     expect(rejectedJob).toEqual({ state: "failed", reason_code: "PROVIDER_VALIDATION_REJECTED" });
     expect(rejectedPublication).toEqual({ dispatching: null, outcome: "abandoned" });
-    const claimAfterRejection = await store.transaction(tx => store.claimRun(tx, unrelatedAfterReject));
+    const claimAfterRejection = await database.transaction(tx => database.store.claimRun(tx, unrelatedAfterReject));
     expect(claimAfterRejection).not.toBeNull();
 
     const ambiguousRepository = `ambiguous-${randomUUID()}`;
     await insertJob(ambiguousRepository, { dispatching: "reply", outcome: "ambiguous" });
     const unrelatedDuringAmbiguity = randomUUID();
-    await pool.query(`
+    createdJobs.push(unrelatedDuringAmbiguity);
+    await database.pool.query(`
       INSERT INTO autoworker.jobs
         (id, config_revision, binding_id, work_item_source_id, work_item_project_key,
          work_item_iid, repository_source_id, repository_key, action, not_before, state)
       VALUES ($1, $2, 'feedback', 'gitlab', 'other-project', 3, 'gitlab', $3,
               'reply', clock_timestamp(), 'waiting')
     `, [unrelatedDuringAmbiguity, "a".repeat(40), ambiguousRepository]);
-    const claimDuringAmbiguity = await store.transaction(tx => store.claimRun(tx, unrelatedDuringAmbiguity));
+    const claimDuringAmbiguity = await database.transaction(tx => database.store.claimRun(tx, unrelatedDuringAmbiguity));
     expect(claimDuringAmbiguity).toBeNull();
   });
 
   it("rolls back marker clearing when terminal job settlement fails", async () => {
     const repository = `rollback-${randomUUID()}`;
     const fixture = await insertJob(repository, { dispatching: "reply" });
-    await pool.query("DROP TRIGGER IF EXISTS test_fail_publication_settlement ON autoworker.jobs");
-    await pool.query(`
+    await database.pool.query("DROP TRIGGER IF EXISTS test_fail_publication_settlement ON autoworker.jobs");
+    await database.pool.query(`
       CREATE OR REPLACE FUNCTION autoworker.test_fail_publication_settlement()
       RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN
@@ -129,26 +133,26 @@ integration("PostgreSQL publication rejection recovery", () => {
       END
       $$
     `);
-    await pool.query(`
+    await database.pool.query(`
       CREATE TRIGGER test_fail_publication_settlement
       BEFORE UPDATE ON autoworker.jobs
       FOR EACH ROW EXECUTE FUNCTION autoworker.test_fail_publication_settlement()
     `);
 
     try {
-      await expect(finishRejectedEffect(store, attemptFor(fixture.id, fixture.attemptId), "reply",
+      await expect(finishRejectedEffect(database.store, attemptFor(fixture.id, fixture.attemptId), "reply",
         "PROVIDER_AUTHENTICATION_REJECTED")).rejects.toThrow("injected terminal settlement failure");
-      const { rows: [publication] } = await pool.query(
+      const { rows: [publication] } = await database.pool.query(
         "SELECT dispatching, outcome FROM autoworker.publications WHERE job_id = $1", [fixture.id],
       );
-      const { rows: [job] } = await pool.query(
+      const { rows: [job] } = await database.pool.query(
         "SELECT state, reason_code FROM autoworker.jobs WHERE id = $1", [fixture.id],
       );
       expect(publication).toEqual({ dispatching: "reply", outcome: "intent" });
       expect(job).toMatchObject({ state: "publishing", reason_code: null });
     } finally {
-      await pool.query("DROP TRIGGER IF EXISTS test_fail_publication_settlement ON autoworker.jobs");
-      await pool.query("DROP FUNCTION IF EXISTS autoworker.test_fail_publication_settlement()");
+      await database.pool.query("DROP TRIGGER IF EXISTS test_fail_publication_settlement ON autoworker.jobs");
+      await database.pool.query("DROP FUNCTION IF EXISTS autoworker.test_fail_publication_settlement()");
     }
   });
 });

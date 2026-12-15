@@ -51,6 +51,41 @@ describe("GitLab write error classification", () => {
   });
 
   it.each([
+    ["classic PAT", "glpat-classic-test-token"],
+    ["fine-grained PAT", "glpat-fine-grained-test-token"],
+  ])("uses the same configured API and HTTPS Git credential flow for a %s", async (_kind, token) => {
+    const fetchMock = configureFetch(url => {
+      if (url.pathname === "/api/v4/user") return json({ id: source.policy.botUserId });
+      if (url.pathname === "/api/v4/projects/5") {
+        return json({ id: source.projectId, default_branch: "main", path_with_namespace: "group/project" });
+      }
+      throw new Error(`Unexpected request origin or path: ${url.href}`);
+    });
+    const configured = new GitLabAdapter({
+      trust: new GitLabTokenTrust({ GITLAB_TOKEN: source.baseUrl }),
+      readSecret: () => token,
+    });
+
+    const access = await configured.repositoryAccess(source);
+
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url.toString()).pathname))
+      .toEqual(["/api/v4/user", "/api/v4/projects/5"]);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(new Headers(init?.headers).get("private-token")).toBe(token);
+      expect(init?.redirect).toBe("error");
+    }
+    expect(access).toEqual({
+      defaultBranch: "main",
+      credential: {
+        remoteUrl: "https://gitlab.example.com/group/project.git",
+        username: "autoworker",
+        password: token,
+      },
+    });
+    expect(access.credential.remoteUrl).not.toContain(token);
+  });
+
+  it.each([
     [401, "AUTHENTICATION_REJECTED"],
     [403, "AUTHORIZATION_REJECTED"],
   ] as const)("classifies a submitted GitLab POST HTTP %i as %s", async (status, code) => {

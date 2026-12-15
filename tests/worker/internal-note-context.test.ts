@@ -147,6 +147,21 @@ describe("worker internal note context", () => {
       .rejects.toMatchObject({ code: "COMMENT_INTERNAL" });
   });
 
+  it.each([
+    ["edited after ingress", { ...threadNote(81, body), edited: true }],
+    ["changed after ingress", threadNote(81, "A changed public body")],
+    ["rewritten by another author", {
+      ...threadNote(81, body),
+      author: { sourceId: source.id, userId: 18, username: "other-user" },
+    }],
+  ] as const)("rejects a queued comment that was %s before worker context load", async (_label, note) => {
+    const providers = registry(thread([note]));
+
+    await expect(loadAuthorizedComment(job(), binding, providers as never))
+      .rejects.toMatchObject({ code: "COMMENT_CHANGED_OR_UNAUTHORIZED" });
+    expect(providers.provider.findOrReplyToThread).toHaveBeenCalledOnce();
+  });
+
   it("rejects an internal primary note before prompt construction", () => {
     const internal = threadNote(81, "INTERNAL_NOTE_MUST_NEVER_REACH_THE_AGENT", true);
     expect(() => taskPrompt(job(), context(internal))).toThrowError("COMMENT_INTERNAL");
@@ -184,8 +199,11 @@ describe("worker internal note context", () => {
       reviewIid: 13,
       implementationBindingId: null,
     };
-    const executeSql = vi.fn(async (sql: string) => sql.includes("FROM autoworker.work_links")
-      ? { rows: [link] } : { rows: [] });
+    const executeSql = vi.fn(async (sql: string) => {
+      if (sql.includes("FROM autoworker.work_links")) return { rows: [link] };
+      if (sql.includes("UPDATE autoworker.jobs")) return { rows: [{ id: currentJob.id }] };
+      return { rows: [] };
+    });
     const tx = { executeSql } as unknown as RuntimeTransaction;
 
     await expect(loadTaskContext(
@@ -322,7 +340,7 @@ describe("worker internal note context", () => {
       repositoryDirectory: vi.fn(async () => "/tmp/internal-note-publish-test"),
     };
     const publisher = new Publisher({
-      store,
+      store: store as never,
       config: { loadConfig } as never,
       providers: providers as never,
       control: control as never,

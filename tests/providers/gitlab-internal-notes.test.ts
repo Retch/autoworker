@@ -208,7 +208,11 @@ describe("GitLab internal notes", () => {
       notes: [internalNote(9, "INTERNAL_ORIGINAL")],
     };
     const { adapter, fetchMock } = adapterWithFetch(() => gitLabResponse([discussion]));
-    const dispatch = vi.fn(async <T>(begin: () => Promise<T>) => begin());
+    let dispatchCalls = 0;
+    const dispatch = <T>(begin: () => Promise<T>): Promise<T> => {
+      dispatchCalls++;
+      return begin();
+    };
 
     const loaded = await adapter.findOrReplyToThread(
       source, { subject: reviewRef, noteId: 9 }, { kind: "load" },
@@ -219,7 +223,7 @@ describe("GitLab internal notes", () => {
 
     expect(loaded).toEqual({ kind: "thread_not_found" });
     expect(replied).toEqual({ kind: "thread_not_found" });
-    expect(dispatch).not.toHaveBeenCalled();
+    expect(dispatchCalls).toBe(0);
     expect(fetchMock.mock.calls.every(([, init]) => init?.method === undefined || init.method === "GET")).toBe(true);
   });
 

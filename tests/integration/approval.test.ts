@@ -1,0 +1,363 @@
+import { randomUUID } from "node:crypto";
+import { PgBoss } from "pg-boss";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
+import { openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
+import { FakeProvider } from "../support/fake-provider.js";
+import { approvedIssue, normalizedEvent, revision, source } from "../support/fixtures.js";
+import { createEventHandler } from "../../src/workflows/events.js";
+import { resolveConfig } from "../../src/config/resolve.js";
+import { RunControl } from "../../src/worker/control.js";
+import type { AttemptRef } from "../../src/db/store.js";
+import {
+  approvalScope, grantApproval, revokeFromAuthenticatedEvent, revokeOnRevisionChange,
+} from "../../src/workflows/approval.js";
+import { RuntimeQueue } from "../../src/queue/pg-boss.js";
+
+const start = new Date("2026-12-01T10:00:00.000Z");
+const sourceFile = [
+  "id: gitlab", "provider: gitlab", "baseUrl: https://gitlab.example.test", "projectId: 5",
+  "webhookSecretRef: TEST_WEBHOOK", "webhookVerification: legacy-secret", "botTokenRef: TEST_BOT",
+  "policy:", "  botUserId: 900", "  authorizedActorIds: [17]",
+].join("\n");
+
+type MutableConfigSnapshot = Omit<ConfigSnapshot, "files"> & { files: Map<string, string> };
+
+function configSnapshot(configRevision: string, waitSeconds?: number, profileId = "pilot"): MutableConfigSnapshot {
+  const approvalDelay = waitSeconds === undefined ? "" : `  waitSeconds: ${waitSeconds}\n`;
+  return {
+    revision: configRevision,
+    diagnostics: [],
+    files: new Map([
+      ["autoworker.yaml", "schemaVersion: 1\nrunner:\n  transport: acp-stdio\n  command: npx\n  args: [--yes, --package=@opencode/cli@2.5.1, --, opencode, acp]\n"],
+      ["sources/gitlab.yaml", `${sourceFile}\n`],
+      ["profiles/pilot.yaml", `id: pilot\nmodel: openai/test-model\ninstructions: Use task context.\npermittedActions: [implement]\n`],
+      ["profiles/changed.yaml", `id: changed\nmodel: openai/test-model\ninstructions: Updated instructions.\npermittedActions: [implement]\n`],
+      ["workflows/implement.yaml", [
+        "id: implement", "events: [work_item.created, work_item.updated]", "priority: 100",
+        `profile: ${profileId}`, "slots:", "  workItems: issues", "  repository: target", "approval:",
+        "  label: agent:ready", approvalDelay, "action:", "  type: implement",
+      ].filter(Boolean).join("\n")],
+      ["bindings/implement.yaml", "id: implement\nworkflow: implement\nslots:\n  issues: gitlab\n  target: gitlab\n"],
+      ["skills/catalog.yaml", "skills: {}\n"],
+      ["skills.lock.yaml", "skills: {}\n"],
+    ]),
+  };
+}
+
+describe("PostgreSQL approval scheduling and live authorization", () => {
+  let database: IsolatedTestDatabase;
+  let originalRevision: string | null = null;
+  const deliveryIds: string[] = [];
+  const jobIds: string[] = [];
+  const approvalIds: string[] = [];
+
+  beforeAll(async () => {
+    database = await openIsolatedTestDatabase("approval");
+    originalRevision = await database.store.getActiveRevision();
+  });
+
+  afterAll(async () => {
+    if (!database) return;
+    try {
+      await database.cleanup(async pool => {
+        if (jobIds.length) await pool.query("DELETE FROM autoworker.jobs WHERE id = ANY($1::uuid[])", [jobIds]);
+        if (deliveryIds.length) await pool.query("DELETE FROM autoworker.deliveries WHERE id = ANY($1::uuid[])", [deliveryIds]);
+        if (approvalIds.length) {
+          await pool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [approvalIds]);
+        }
+      });
+      await database.pool.query(
+        "UPDATE autoworker.active_revision SET revision = $1 WHERE singleton",
+        [originalRevision],
+      );
+    } finally {
+      await database.close();
+    }
+  });
+
+  async function setActiveRevision(configRevision: string): Promise<void> {
+    const active = await database.store.getActiveRevision();
+    if (active !== configRevision) {
+      const changed = await database.store.compareAndSetActiveRevision(active, configRevision);
+      if (!changed) throw new Error("Could not set the isolated test configuration revision.");
+    }
+  }
+
+  async function schedule(options: {
+    acceptedWaitSeconds?: number;
+    activeWaitSeconds?: number;
+    activeProfileId?: string;
+    liveApproved?: boolean;
+  }) {
+    const changesOnActivation = options.activeWaitSeconds !== undefined || options.activeProfileId !== undefined;
+    const acceptedRevision = changesOnActivation ? "b".repeat(40) : revision;
+    const activeRevision = changesOnActivation ? revision : acceptedRevision;
+    const accepted = configSnapshot(acceptedRevision, options.acceptedWaitSeconds);
+    const active = changesOnActivation
+      ? configSnapshot(activeRevision, options.activeWaitSeconds, options.activeProfileId ?? "pilot")
+      : accepted;
+    const snapshots = new Map([[acceptedRevision, accepted], [activeRevision, active]]);
+    await setActiveRevision(activeRevision);
+
+    const event = normalizedEvent({
+      occurredAt: undefined,
+      workItem: { ref: { sourceId: source.id, projectId: source.projectId, kind: "work_item", iid: 10_000 + deliveryIds.length } },
+    });
+    const provider = new FakeProvider();
+    provider.setIssue(options.liveApproved === false
+      ? { ...approvedIssue({ ref: event.workItem.ref }), state: "open", labels: [] }
+      : approvedIssue({ ref: event.workItem.ref }));
+    provider.setNormalization("approved-event", { kind: "event", event });
+    const id = await database.transaction(tx => database.store.insertDelivery(tx, {
+      sourceId: source.id,
+      providerDeliveryId: `approval-${randomUUID()}`,
+      configRevision: acceptedRevision,
+      eventType: event.type,
+      body: Buffer.from(JSON.stringify({ fakeCase: "approved-event" })),
+    }));
+    if (!id) throw new Error("The isolated approval delivery was not inserted.");
+    deliveryIds.push(id);
+
+    const config = new ConfigRepository(".");
+    config.loadConfig = async requestedRevision => {
+      const value = snapshots.get(requestedRevision);
+      if (!value) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return value;
+    };
+    const queueCalls: Array<{ jobId: string; notBefore: Date }> = [];
+    const queue = new RuntimeQueue(new PgBoss({ connectionString: "postgres://127.0.0.1:1/not-used" }));
+    queue.enqueueEvent = async () => {};
+    queue.enqueueRun = async (_tx, jobId, notBefore) => {
+      queueCalls.push({ jobId, notBefore });
+    };
+    const handler = createEventHandler({
+      config,
+      providers: { get: () => provider },
+      store: database.store,
+      queue,
+      now: () => start,
+    });
+    const pendingDelivery = await database.transaction(tx => database.store.lockDelivery(tx, id));
+    if (!pendingDelivery?.rawPayload) throw new Error("The approval delivery payload was not retained while pending.");
+    const delivery = { ...pendingDelivery, rawPayload: pendingDelivery.rawPayload };
+    await database.transaction(tx => handler(tx, delivery, new AbortController().signal));
+
+    const persisted = await database.pool.query<{ id: string; notBefore: Date; approvalId: string }>(
+      'SELECT id, not_before AS "notBefore", approval_id AS "approvalId" FROM autoworker.jobs WHERE delivery_id = $1',
+      [id],
+    );
+    for (const row of persisted.rows) {
+      jobIds.push(row.id);
+      approvalIds.push(row.approvalId);
+    }
+    return { persisted: persisted.rows, queueCalls, provider, event, config, id };
+  }
+
+  it.each([
+    ["default", undefined, 30_000],
+    ["custom 60-second", 60, 60_000],
+    ["zero", 0, 0],
+  ] as const)("persists the %s delay from injected T0", async (_label, waitSeconds, delta) => {
+    const result = await schedule({ acceptedWaitSeconds: waitSeconds });
+    expect(result.persisted).toHaveLength(1);
+    expect(result.persisted[0].notBefore.getTime() - start.getTime()).toBe(delta);
+    expect(result.queueCalls[0].notBefore.getTime() - start.getTime()).toBe(delta);
+  });
+
+  it("still requires a live approval label when the configured delay is zero", async () => {
+    const result = await schedule({ acceptedWaitSeconds: 0, liveApproved: false });
+    expect(result.persisted).toHaveLength(0);
+    expect(result.queueCalls).toHaveLength(0);
+    expect(result.provider.issueReads).toHaveLength(1);
+  });
+
+  it("keeps the accepted delay after compatible activation changes delay and profile", async () => {
+    const result = await schedule({
+      acceptedWaitSeconds: 60,
+      activeWaitSeconds: 0,
+      activeProfileId: "changed",
+    });
+    expect(result.persisted).toHaveLength(1);
+    expect(result.persisted[0].notBefore.getTime() - start.getTime()).toBe(60_000);
+    expect(result.queueCalls[0].notBefore.getTime() - start.getTime()).toBe(60_000);
+    for (let retry = 0; retry < 2; retry++) {
+      await expect(database.transaction(tx => database.store.claimRun(tx, result.persisted[0].id)))
+        .resolves.toBeTruthy();
+    }
+    const retried = await database.pool.query<{ notBefore: Date }>(
+      'SELECT not_before AS "notBefore" FROM autoworker.jobs WHERE id = $1', [result.persisted[0].id],
+    );
+    expect(retried.rows[0].notBefore.getTime() - start.getTime()).toBe(60_000);
+  });
+
+  it("cancels a default-delay job withdrawn at T0 plus five seconds", async () => {
+    const result = await schedule({});
+    const withdrawal = {
+      ...result.event,
+      type: "work_item.updated" as const,
+      occurredAt: new Date(start.getTime() + 5_000).toISOString(),
+      workItem: { ...result.event.workItem, labels: [] },
+      changes: { labels: { previous: ["agent:ready"], current: [] } },
+      labelsAdded: [],
+      labelsRemoved: ["agent:ready"],
+    };
+    const config = resolveConfig(configSnapshot(revision));
+    await database.transaction(tx => revokeFromAuthenticatedEvent(tx, withdrawal, config));
+    const state = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
+      [result.persisted[0].id],
+    );
+
+    expect(state.rows[0]).toMatchObject({ state: "cancelled", reasonCode: "APPROVAL_LABEL_REMOVED" });
+    await expect(database.transaction(tx => database.store.claimRun(tx, result.persisted[0].id)))
+      .resolves.toBeNull();
+    expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("blocks a late generation-one result from publishing after generation two is approved", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    expect(attemptId).toBeTruthy();
+    const withdrawal = {
+      ...result.event,
+      type: "work_item.updated" as const,
+      occurredAt: new Date(start.getTime() + 5_000).toISOString(),
+      workItem: { ...result.event.workItem, labels: [] },
+      changes: { labels: { previous: ["agent:ready"], current: [] } },
+      labelsAdded: [],
+      labelsRemoved: ["agent:ready"],
+    };
+    await database.transaction(tx => revokeFromAuthenticatedEvent(
+      tx, withdrawal, resolveConfig(configSnapshot(revision)),
+    ));
+    const state = await database.pool.query<{ state: string; reasonCode: string; terminalAt: Date | null }>(
+      'SELECT state, reason_code AS "reasonCode", terminal_at AS "terminalAt" FROM autoworker.jobs WHERE id = $1',
+      [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancel_requested", reasonCode: "APPROVAL_LABEL_REMOVED" });
+    expect(state.rows[0].terminalAt).toBeNull();
+
+    const configSnapshotForReapproval = configSnapshot(revision);
+    const config = new ConfigRepository(".");
+    config.loadConfig = async () => configSnapshotForReapproval;
+    const activeConfig = resolveConfig(configSnapshotForReapproval);
+    const binding = activeConfig.bindings.get("implement");
+    if (!binding) throw new Error("The implementation binding is missing.");
+    result.provider.setIssueLabels(result.event.workItem.ref, ["agent:ready"]);
+    const nextApprovalId = await database.transaction(tx => grantApproval(
+      tx,
+      approvalScope(binding, result.event.workItem.ref.iid),
+      revision,
+      new Date(start.getTime() + 10_000).toISOString(),
+    ));
+    expect(nextApprovalId).toBeTruthy();
+    expect(nextApprovalId).not.toBe(run.approvalId);
+    await expect(database.transaction(tx => database.store.getApproval(run.approvalId!, tx)))
+      .resolves.toBeNull();
+
+    // This is the old runner's late write result, after a distinct approval generation exists.
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId: attemptId!,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const control = new RunControl(database.store, config, { get: () => result.provider });
+    await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
+      .rejects.toMatchObject({ code: "RUN_CANCELLED" });
+    expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("revokes a waiting generation when its binding is disabled by configuration activation", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    const nextRevision = "d".repeat(40);
+    const previous = configSnapshot(revision);
+    const disabled = configSnapshot(nextRevision);
+    disabled.files.set(
+      "bindings/implement.yaml",
+      "id: implement\nworkflow: implement\nenabled: false\nslots:\n  issues: gitlab\n  target: gitlab\n",
+    );
+    const snapshots = new Map([[revision, previous], [nextRevision, disabled]]);
+    const config = new ConfigRepository(".");
+    config.loadConfig = async requestedRevision => {
+      const value = snapshots.get(requestedRevision);
+      if (!value) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return value;
+    };
+
+    await database.transaction(tx => revokeOnRevisionChange(config)(tx, revision, nextRevision));
+    const state = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1', [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancelled", reasonCode: "BINDING_CHANGED" });
+    expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("revokes a waiting generation when its binding is repointed to another target", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    const nextRevision = "e".repeat(40);
+    const previous = configSnapshot(revision);
+    const repointed = configSnapshot(nextRevision);
+    repointed.files.set("sources/alternate.yaml", [
+      "id: alternate", "provider: gitlab", "baseUrl: https://gitlab.example.test", "projectId: 6",
+      "webhookSecretRef: TEST_WEBHOOK", "webhookVerification: legacy-secret", "botTokenRef: TEST_BOT",
+      "policy:", "  botUserId: 900", "  authorizedActorIds: [17]",
+    ].join("\n"));
+    repointed.files.set(
+      "bindings/implement.yaml",
+      "id: implement\nworkflow: implement\nslots:\n  issues: gitlab\n  target: alternate\n",
+    );
+    const snapshots = new Map([[revision, previous], [nextRevision, repointed]]);
+    const config = new ConfigRepository(".");
+    config.loadConfig = async requestedRevision => {
+      const value = snapshots.get(requestedRevision);
+      if (!value) throw new Error(`Missing test revision ${requestedRevision}.`);
+      return value;
+    };
+
+    await database.transaction(tx => revokeOnRevisionChange(config)(tx, revision, nextRevision));
+    const state = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1', [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancelled", reasonCode: "BINDING_CHANGED" });
+    expect(result.provider.draftWrites).toHaveLength(0);
+  });
+
+  it("denies a final repository write after live approval disappears without a webhook", async () => {
+    const result = await schedule({});
+    const run = result.persisted[0];
+    if (!run) throw new Error("The approved run was not persisted.");
+    await database.pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [run.id]);
+    const attemptId = await database.transaction(tx => database.store.claimRun(tx, run.id));
+    if (!attemptId) throw new Error("The approved run could not be claimed.");
+    result.provider.setIssueLabels(result.event.workItem.ref, []);
+
+    const attempt: AttemptRef = {
+      jobId: run.id,
+      attemptId,
+      signal: new AbortController().signal,
+      transaction: action => database.transaction(action),
+      settlementTransaction: action => database.transaction(action),
+      assertQueueClaim: async () => {},
+    };
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
+      .rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
+
+    const state = await database.pool.query<{ state: string; reasonCode: string }>(
+      'SELECT state, reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1', [run.id],
+    );
+    expect(state.rows[0]).toMatchObject({ state: "cancel_requested", reasonCode: "APPROVAL_NOT_LIVE" });
+    expect(result.provider.draftWrites).toHaveLength(0);
+  });
+});

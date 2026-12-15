@@ -38,6 +38,15 @@ function updateEvent(
 }
 
 describe("label filters and changed-field triggers", () => {
+  it("matches equality filters only when the selected normalized field equals the configured value", () => {
+    const event = updateEvent(["agent:ready"], [], [], ["agent:ready"]);
+    const open: EventFilter = { path: "/workItem/state", op: "equals", value: "open" };
+    const closed: EventFilter = { path: "/workItem/state", op: "equals", value: "closed" };
+
+    expect(matchesFilter(event, open)).toBe(true);
+    expect(matchesFilter(event, closed)).toBe(false);
+  });
+
   it("keeps membership matched without treating an unrelated label addition as a trigger", () => {
     const event = updateEvent(
       ["agent:ready", "priority:high"],

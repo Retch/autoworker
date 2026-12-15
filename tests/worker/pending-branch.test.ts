@@ -149,6 +149,7 @@ function memoryTransaction(initial: PendingBotBranch | null = null) {
     if (sql.includes("DELETE FROM autoworker.pending_bot_branches")) {
       if (state.pending?.confirmedSha !== values[2]) return { rows: [] };
       const removed = state.pending;
+      if (!removed) return { rows: [] };
       state.pending = null;
       return { rows: [{ repositoryKey: removed.repositoryKey }] };
     }
@@ -158,6 +159,33 @@ function memoryTransaction(initial: PendingBotBranch | null = null) {
 }
 
 describe("durable pending bot-branch ownership", () => {
+  it("does not start a remote publication for a stale runtime attempt", async () => {
+    const currentJob = job({ state: "running", attemptId: "00000000-0000-4000-8000-000000000099" });
+    const store = { getJob: vi.fn(async () => currentJob) };
+    const control = new RunControl(
+      store as never,
+      { loadConfig: vi.fn(async () => { throw new Error("a stale attempt must fail before loading config"); }) } as never,
+      { get: vi.fn() } as never,
+    );
+    const staleAttempt = {
+      jobId: currentJob.id,
+      attemptId: "00000000-0000-4000-8000-000000000002",
+      signal: new AbortController().signal,
+      transaction: async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) =>
+        action({ executeSql: vi.fn(async () => ({ rows: [] })) } as unknown as RuntimeTransaction),
+      settlementTransaction: async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) =>
+        action({ executeSql: vi.fn(async () => ({ rows: [] })) } as unknown as RuntimeTransaction),
+      assertQueueClaim: vi.fn(async () => undefined),
+    };
+    const remoteWrite = vi.fn(async () => "submitted");
+    const dispatch = control.guardedDispatch({ ...staleAttempt, effect: "repository" });
+
+    await expect(dispatch(remoteWrite)).rejects.toMatchObject({ code: "STALE_ATTEMPT" });
+
+    expect(store.getJob).toHaveBeenCalledOnce();
+    expect(remoteWrite).not.toHaveBeenCalled();
+  });
+
   it("records the first confirmed push and treats the same effect as idempotent", async () => {
     const db = memoryTransaction();
 
@@ -255,7 +283,7 @@ describe("durable pending bot-branch ownership", () => {
     })).resolves.toMatchObject({ baseSha: shaA, review });
 
     expect(remoteHead).toHaveBeenCalledTimes(2);
-    expect(worktrees.fetchBase).toHaveBeenCalledWith({ source }, { branch: "main" });
+    expect(worktrees.fetchBase).toHaveBeenCalledWith({ source }, { branch });
     expect(provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branch, "main");
   });
 

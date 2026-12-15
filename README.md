@@ -105,6 +105,46 @@ usage errors, and `3` for an expired `jobs wait` (the job keeps running).
 For details on creating and rotating Podman secrets, see
 [Prepare persistent inputs and credentials](docs/operations/pilot.md#prepare-persistent-inputs-and-credentials).
 
+## Test prerequisites and commands
+
+The unit/provider suites use sanitized payloads, the local fake provider, and
+controlled HTTP responses. They do not call a live GitLab instance, use real
+credentials, or make real model requests. Run focused suites with:
+
+```bash
+npx vitest run tests/config tests/providers tests/workflows tests/worker tests/support/fake-provider.test.ts tests/runner/acp.test.ts tests/runner/process.test.ts tests/runner/worktree.test.ts
+```
+
+PostgreSQL integration suites use the real runtime migrations and transactions.
+They require an explicitly configured, disposable database whose name is
+`autoworker_test` or `autoworker_test_<suffix>`; the test harness refuses an
+unset URL or any other database name and serializes cooperating test processes.
+It does not truncate shared tables. Create a fresh local database, then set the
+URL and run the complete suite:
+
+```bash
+export AUTOWORKER_TEST_DATABASE_URL='postgresql://<test-user>:<test-password>@127.0.0.1:5432/autoworker_test'
+npm test
+npm run typecheck
+```
+
+The fake ACP process tests rely on POSIX process-group signals. Run them on
+Linux (or another compatible POSIX host); they do not launch a real model.
+
+The runner suites cover fake-ACP protocol/cancellation behavior, target-branch
+and exact MR-head worktree selection, blocked checkout skill discovery, and
+cleanup/reconciliation decisions. Git process calls are stubbed in the
+worktree suite. The PostgreSQL pending-branch suite covers recovery after an
+accepted push and cancellation before draft creation, but it does not kill a
+child worker process at the external-write boundary.
+
+These automated and mocked tests do not prove Linux user separation, filesystem
+access controls, process-group behavior, or container isolation. Those checks
+require a supported Linux host with the documented worker prerequisites and an
+isolated Fedora worker environment; report them separately from automated
+mock coverage.
+See [worker prerequisites and trust boundaries](docs/operations/worker-boundaries.md).
+
 ## V1 foundation handoff
 
 ### GitLab PAT trust
