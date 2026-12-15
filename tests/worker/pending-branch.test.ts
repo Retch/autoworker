@@ -552,7 +552,7 @@ describe("durable pending bot-branch ownership", () => {
     expect(pushCandidate).toHaveBeenCalledTimes(pushCalls);
   });
 
-  it("runs the current configured check on an adopted no-change SHA and creates no draft on failure", async () => {
+  it.each([false, true])("checks an adopted no-change SHA before publication (check passes: %s)", async checkPass => {
     const currentJob = job({
       state: "running",
       completedSteps: [],
@@ -564,6 +564,7 @@ describe("durable pending bot-branch ownership", () => {
     } as unknown as ResolvedBinding;
     const snapshot = {} as never;
     const queryLog: string[] = [];
+    const insertedPublication: unknown[][] = [];
     const tx = {
       executeSql: vi.fn(async (sql: string, values: unknown[] = []) => {
         queryLog.push(sql);
@@ -576,13 +577,18 @@ describe("durable pending bot-branch ownership", () => {
             confirmedAt: pending().confirmedAt,
           }] };
         }
-        if (sql.includes("FROM autoworker.publications p")) return { rows: [] };
         if (sql.includes("completed_steps")) {
           const step = values[2] as string;
           if (!currentJob.completedSteps.includes(step)) currentJob.completedSteps.push(step);
           if (values[3]) currentJob.checkResult = values[3] as JobRecord["checkResult"];
           return { rows: [{ id: currentJob.id }] };
         }
+        if (sql.includes("INSERT INTO autoworker.publications")) {
+          insertedPublication.push(values);
+          return { rows: [{ job_id: currentJob.id }] };
+        }
+        if (sql.includes("FROM autoworker.publications p")) return { rows: [] };
+        if (sql.includes("SET state = 'publishing'")) return { rows: [{ id: currentJob.id }] };
         if (sql.includes("SET state = $3")) {
           currentJob.state = values[2] as JobRecord["state"];
           currentJob.reasonCode = values[3] as string;
@@ -638,6 +644,8 @@ describe("durable pending bot-branch ownership", () => {
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });
+    const resumePublication = vi.fn(async () => "succeeded" as const);
+    Object.defineProperty(worker, "publisher", { value: { resumePublication } });
     vi.mocked(resolveConfig).mockReturnValue({
       bindings: new Map([[checkBinding.binding.id, checkBinding]]),
       limits: { codingDeadlineSeconds: 60 },
@@ -646,7 +654,7 @@ describe("durable pending bot-branch ownership", () => {
     vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
     vi.mocked(runAgent).mockResolvedValue({ stopReason: "end_turn", output: "" } as never);
     vi.mocked(commitChanges).mockResolvedValue(null);
-    vi.mocked(runCheck).mockResolvedValue(false);
+    vi.mocked(runCheck).mockResolvedValue(checkPass);
     vi.mocked(remoteHead).mockResolvedValue(shaA);
     vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue(undefined as never);
     vi.spyOn(worker.control, "monitor").mockReturnValue({
@@ -656,10 +664,9 @@ describe("durable pending bot-branch ownership", () => {
     vi.spyOn(worker.control, "recordRunnerStarting").mockResolvedValue(undefined);
     vi.spyOn(worker.control, "recordRunnerStopped").mockResolvedValue(undefined);
 
-    await expect(worker.runJob(currentJob.id, attempt)).resolves.toBe("failed");
+    const outcome = await worker.runJob(currentJob.id, attempt);
+    expect(outcome).toBe(checkPass ? "succeeded" : "failed");
 
-    expect(currentJob.reasonCode).toBe("CHECK_FAILED");
-    expect(currentJob.checkResult).toBe("failed");
     expect(worktrees.prepareWorktree).toHaveBeenCalledWith({ source }, shaA, currentJob.id);
     expect(worktrees.prepareCheckCheckout).toHaveBeenCalledWith({ source }, worktree, shaA);
     expect(runCheck).toHaveBeenCalledWith(checkWorktree, ["verify"], expect.any(AbortSignal));
@@ -668,9 +675,21 @@ describe("durable pending bot-branch ownership", () => {
       instructions: "Use the task context.",
       task: expect.stringContaining("Current description"),
     }), expect.any(AbortSignal));
-    expect(provider.createDraftReview).not.toHaveBeenCalled();
     expect(pushCandidate).not.toHaveBeenCalled();
-    expect(queryLog.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(false);
+    if (checkPass) {
+      expect(currentJob.checkResult).toBe("passed");
+      expect(queryLog.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(true);
+      expect(insertedPublication).toHaveLength(1);
+      expect(insertedPublication[0][3]).toBe(shaA);
+      expect(insertedPublication[0][5]).toBe(shaA);
+      expect(resumePublication).toHaveBeenCalledOnce();
+    } else {
+      expect(currentJob.reasonCode).toBe("CHECK_FAILED");
+      expect(currentJob.checkResult).toBe("failed");
+      expect(provider.createDraftReview).not.toHaveBeenCalled();
+      expect(queryLog.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(false);
+      expect(resumePublication).not.toHaveBeenCalled();
+    }
   });
 
   it("creates one draft from an adopted confirmed SHA without pushing it again", async () => {

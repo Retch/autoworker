@@ -171,6 +171,15 @@ and only then resumes publication. Publication recovery owns errors after an
 intent exists: database, lease, or provider-read failures must not be
 reclassified as preparation failures or cause an external write to be replayed.
 
+Preparation returns either a terminal finish decision or one publication
+intent; it never publishes. A fresh implementation with no commit and no
+prepared reply finishes as `NO_CHANGES` without an intent or empty draft. A
+verified pending branch is different: if ACP makes no change, the configured
+check still runs against that exact confirmed SHA. A passing or `not_run` check
+can return an adoption intent so publication may create a draft from the
+confirmed branch; a failed check returns `CHECK_FAILED` without pinning a
+candidate, staging a reply, or creating an intent.
+
 The attempt wrapper applies typed preparation-error mapping and preserves
 abort, durable-intent, and `ACP_CLEANUP_UNCONFIRMED` precedence. It removes
 final artifacts only after a non-retry terminal outcome is durable, the same

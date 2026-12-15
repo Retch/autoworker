@@ -8,6 +8,7 @@ import { JobBlocked, loadTaskContext } from "../../src/worker/context.js";
 import { RunWorker } from "../../src/worker/run.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { RunnerError } from "../../src/runner/process.js";
+import { runCheck } from "../../src/worker/check.js";
 import { commitChanges } from "../../src/worker/git.js";
 import { prepareProfileSkills } from "../../src/skills/lock.js";
 import {
@@ -31,6 +32,7 @@ vi.mock("../../src/runner/process.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/runner/process.js")>();
   return { ...actual, assertRunnerAvailable: vi.fn() };
 });
+vi.mock("../../src/worker/check.js", () => ({ runCheck: vi.fn() }));
 vi.mock("../../src/worker/git.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/worker/git.js")>();
   return { ...actual, commitChanges: vi.fn() };
@@ -74,7 +76,13 @@ interface ScenarioOptions {
   closedBeforeContext?: boolean;
   cancelDuringRunner?: boolean;
   abortDuringRunner?: boolean;
+  alreadyAnswered?: boolean;
   runnerError?: RunnerError;
+  check?: [string, ...string[]];
+  checkPass?: boolean;
+  modelOutput?: string;
+  replyTemplate?: JobRecord["replyTemplate"];
+  checkError?: RunnerError;
   publication?: PublicationRecord | null;
   initialState?: JobRecord["state"];
   terminal?: boolean;
@@ -83,7 +91,7 @@ interface ScenarioOptions {
 }
 
 async function runScenario(options: ScenarioOptions) {
-  const isReviewAction = options.action === "follow_up" || options.action === "reply";
+  const isReviewAction = options.action === "follow_up" || options.action === "reply" || options.action === "clarify";
   const currentJob = job({
     state: options.initialState ?? "running",
     terminalAt: options.terminal ? new Date("2026-12-01T10:01:00Z") : null,
@@ -91,6 +99,7 @@ async function runScenario(options: ScenarioOptions) {
     bindingId: "feedback",
     approvalId: options.action === "follow_up" ? "00000000-0000-4000-8000-000000000013" : null,
     action: options.action,
+    replyTemplate: options.replyTemplate ?? null,
     reviewIid: isReviewAction ? botReviewRecord.ref.iid : null,
     commentSubject: isReviewAction ? "review" : null,
     noteId: isReviewAction ? originalNote.id : null,
@@ -105,7 +114,7 @@ async function runScenario(options: ScenarioOptions) {
     },
     workflow: workflow({
       id: "feedback",
-      action: { type: "handle_feedback" },
+      action: { type: "handle_feedback", ...(options.check ? { check: options.check } : {}) },
     }),
   }) as ResolvedBinding;
   const link = options.linked === false || !isReviewAction ? null : {
@@ -157,13 +166,16 @@ async function runScenario(options: ScenarioOptions) {
   };
   const provider = {
     findOpenReviewByBranch: vi.fn(async () => options.review === undefined ? botReviewRecord : options.review),
-    findOrReplyToThread: vi.fn(async () => ({ kind: "reply_not_found" as const })),
+    findOrReplyToThread: vi.fn(async () => options.alreadyAnswered
+      ? { kind: "reply" as const, note: originalNote }
+      : { kind: "reply_not_found" as const }),
   };
   const worktree = { jobId: currentJob.id, path: "/worker/jobs/checkout", runtimePath: "/worker/jobs", baseSha: sha };
   const worktrees = {
     removeJob: vi.fn(async () => undefined),
     fetchBase: vi.fn(async () => ({ sha, defaultBranch: "main" })),
     prepareWorktree: vi.fn(async () => worktree),
+    prepareCheckCheckout: vi.fn(async () => ({ ...worktree, path: "/worker/jobs/check-checkout" })),
     finishEditing: vi.fn(async () => undefined),
     pinCandidate: vi.fn(async () => undefined),
     stageReply: vi.fn(async () => undefined),
@@ -197,19 +209,27 @@ async function runScenario(options: ScenarioOptions) {
       attemptController.abort(new Error("attempt lease lost"));
       return { stopReason: "cancelled", output: "" } as never;
     }
-    return { stopReason: "end_turn", output: "A useful answer." } as never;
+    return { stopReason: "end_turn", output: options.modelOutput ?? "A useful answer." } as never;
   });
   vi.mocked(commitChanges).mockResolvedValue(options.changedSha ?? null);
+  vi.mocked(runCheck).mockImplementation(async () => {
+    if (options.checkError) throw options.checkError;
+    return options.checkPass ?? true;
+  });
   publisherMock.resume.mockResolvedValue(options.publisherOutcome ?? "succeeded");
   if (options.publisherError) publisherMock.resume.mockRejectedValue(options.publisherError);
 
-  const configLoad = vi.fn(async () => ({}));
+  const acceptedSnapshot = {};
+  const configLoad = vi.fn(async () => acceptedSnapshot);
+  const readModelKey = vi.fn(async () => "model-key");
+  const onRunnerCleanupUnconfirmed = vi.fn();
   const worker = new RunWorker({
     store: store as never,
     config: { loadConfig: configLoad } as never,
     providers: { get: () => provider } as never,
     runtimeDirectory: "/worker/runtime",
-    readModelKey: vi.fn(async () => "model-key"),
+    readModelKey,
+    onRunnerCleanupUnconfirmed,
   });
   Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
   Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });
@@ -219,7 +239,7 @@ async function runScenario(options: ScenarioOptions) {
     signal: AbortSignal.any([attemptController.signal, monitorController.signal]),
     stop: monitorStop,
   } as never);
-  vi.spyOn(worker.control, "recordRunnerStarting").mockImplementation(async () => {
+  const recordRunnerStarting = vi.spyOn(worker.control, "recordRunnerStarting").mockImplementation(async () => {
     currentJob.runnerStartedAt = new Date();
     currentJob.runnerStoppedAt = null;
   });
@@ -236,8 +256,9 @@ async function runScenario(options: ScenarioOptions) {
     error = caught;
   }
   return {
-    result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedReview, worktree,
-    recordRunnerStopped, configLoad, monitorStop, error,
+    result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedBinding, selectedReview, worktree,
+    recordRunnerStarting, recordRunnerStopped, configLoad, acceptedSnapshot, monitorStop,
+    readModelKey, onRunnerCleanupUnconfirmed, error,
   };
 }
 
@@ -251,8 +272,13 @@ describe("review worker orchestration", () => {
 
     expect(state.result).toBe("succeeded");
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ mode: "answer" }), expect.any(AbortSignal));
+    expect(state.recordRunnerStarting.mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(runAgent).mock.invocationCallOrder[0]);
+    expect(state.readModelKey).toHaveBeenCalledWith("openai");
+    expect(prepareProfileSkills).toHaveBeenCalledWith(state.acceptedSnapshot, state.selectedBinding.profile.id);
     expect(commitChanges).not.toHaveBeenCalled();
     expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).toHaveBeenCalledOnce();
     expect(state.provider.findOrReplyToThread).toHaveBeenCalledWith(
       source,
       { subject: botReviewRecord.ref, noteId: originalNote.id },
@@ -311,6 +337,8 @@ describe("review worker orchestration", () => {
     expect(state.currentJob.reasonCode).toBe("APPROVAL_LABEL_REMOVED");
     expect(state.worktrees.prepareWorktree).toHaveBeenCalledOnce();
     expect(state.worktrees.removeJob).toHaveBeenCalledTimes(2);
+    expect(state.recordRunnerStopped).toHaveBeenCalledOnce();
+    expect(state.monitorStop).toHaveBeenCalledOnce();
     expect(state.sqlCalls.some(sql => sql.includes("INSERT INTO autoworker.publications"))).toBe(false);
   });
 
@@ -394,6 +422,94 @@ describe("review worker orchestration", () => {
     expect(state.error).toMatchObject({ message: "attempt lease lost" });
     expect(state.worktrees.prepareWorktree).toHaveBeenCalledOnce();
     expect(state.worktrees.removeJob).toHaveBeenCalledOnce();
+    expect(state.monitorStop).toHaveBeenCalledOnce();
+  });
+
+  it("uses the clarification template without ACP or checkout", async () => {
+    const state = await runScenario({ action: "clarify" });
+
+    expect(state.result).toBe("succeeded");
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(commitChanges).not.toHaveBeenCalled();
+    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith(
+      { source }, expect.any(String),
+      "Could you clarify what you need? Use `@autoworker explain …` for an answer or `@autoworker fix …` to request a change.",
+    );
+    expect(state.insertedIntent).toHaveLength(1);
+  });
+
+  it("uses the approval-required template without starting a writer", async () => {
+    const state = await runScenario({ action: "reply", replyTemplate: "approval_required" });
+
+    expect(state.result).toBe("succeeded");
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(commitChanges).not.toHaveBeenCalled();
+    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).toHaveBeenCalledOnce();
+    expect(state.insertedIntent).toHaveLength(1);
+  });
+
+  it("does not start ACP or create intent when the reply marker already exists", async () => {
+    const state = await runScenario({ action: "reply", alreadyAnswered: true });
+
+    expect(state.result).toBe("succeeded");
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).not.toHaveBeenCalled();
+    expect(state.insertedIntent).toHaveLength(0);
+    expect(publisherMock.resume).not.toHaveBeenCalled();
+  });
+
+  it("quotes, escapes mentions, and preserves each model-output line as reply content", async () => {
+    const state = await runScenario({
+      action: "reply", modelOutput: " /merge\n@team\n\nhello ",
+    });
+
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith(
+      { source }, expect.any(String), "> /merge\n> @\u200Bteam\n> \n> hello",
+    );
+    expect(state.insertedIntent).toHaveLength(1);
+  });
+
+  it("limits model replies to 12,000 characters before line quoting", async () => {
+    const state = await runScenario({ action: "reply", modelOutput: "x".repeat(12_001) });
+
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith(
+      { source }, expect.any(String), `> ${"x".repeat(12_000)}`,
+    );
+  });
+
+  it("checks candidate B and stages no candidate, reply, or intent when that check fails", async () => {
+    const state = await runScenario({
+      action: "follow_up", changedSha: candidateSha, check: ["verify"], checkPass: false,
+    });
+
+    expect(state.result).toBe("failed");
+    expect(state.currentJob.reasonCode).toBe("CHECK_FAILED");
+    expect(state.worktrees.prepareCheckCheckout).toHaveBeenCalledWith({ source }, state.worktree, candidateSha);
+    expect(runCheck).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "/worker/jobs/check-checkout" }), ["verify"], expect.any(AbortSignal),
+    );
+    expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).not.toHaveBeenCalled();
+    expect(state.insertedIntent).toHaveLength(0);
+    expect(publisherMock.resume).not.toHaveBeenCalled();
+  });
+
+  it("preserves final artifacts and requests replacement when check shutdown is unconfirmed", async () => {
+    const state = await runScenario({
+      action: "follow_up", changedSha: candidateSha, check: ["verify"],
+      checkError: new RunnerError("ACP_CLEANUP_UNCONFIRMED"),
+    });
+
+    expect(state.result).toBe("needs_attention");
+    expect(state.currentJob.reasonCode).toBe("RUNNER_STOP_UNCONFIRMED");
+    expect(state.recordRunnerStopped).not.toHaveBeenCalled();
+    expect(state.worktrees.removeJob).toHaveBeenCalledOnce();
+    expect(state.onRunnerCleanupUnconfirmed).toHaveBeenCalledOnce();
     expect(state.monitorStop).toHaveBeenCalledOnce();
   });
 });

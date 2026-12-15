@@ -20,6 +20,8 @@ flowchart LR
 
 OpenCode edits a job-specific Git worktree. The worker checks approval and publishes the draft merge request for human review. A saved publication resumes before preparation; otherwise one owned attempt either settles without publication or records one durable intent before any external write.
 
+A fresh implementation with no changes finishes without a publication intent or empty draft. A verified pending branch with no new changes still checks its confirmed head and may be adopted for draft creation only after that check passes or is explicitly `not_run`.
+
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
 
 Autoworker V1 routes authorized GitLab issue and review events to a single
