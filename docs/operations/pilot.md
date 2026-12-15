@@ -243,6 +243,22 @@ a cancellation request. Compare `cancelRequestedAt`, `runnerStartedAt` and
 publication object. Inspect the pushed and observed SHAs, MR URL/IID, reply
 note ID, and any `dispatching` value before drawing conclusions about writes.
 
+For definitive provider rejections, use the reason code to guide correction:
+
+- `PROVIDER_AUTHENTICATION_REJECTED`: check that the worker PAT reference is
+  available and that the token is valid for this GitLab instance.
+- `PROVIDER_AUTHORIZATION_REJECTED`: check the bot's project membership and
+  permissions for the rejected operation.
+- `PROVIDER_VALIDATION_REJECTED`: check the configured branch, title, note
+  content, and other operation inputs.
+
+These outcomes clear only the matching rejected effect marker. A confirmed
+push remains recorded; a later rejected draft or follow-up reply needs
+attention rather than being reported as a complete publication. Unknown
+responses remain ambiguous and keep the repository fenced. Never clear an
+unresolved marker without checking the authoritative GitLab branch, MR, or
+reply state and using an authorized administrative repair.
+
 Run `doctor` as an explicit operator diagnostic in a fresh worker-image
 container on the same networks. Give it only scratch runtime storage and the
 secrets necessary for its probes:

@@ -1,7 +1,7 @@
 import type { GitLabTokenTrust } from "../../config/credential-trust.js";
 import { canonicalGitLabBaseUrl } from "../../config/resolve.js";
 import type { SourceConfig } from "../../config/schema.js";
-import type { GitCredential, ReadSecret } from "../contracts.js";
+import { ProviderWriteRejected, type GitCredential, type ReadSecret } from "../contracts.js";
 
 export class GitLabHttpError extends Error {
   constructor(readonly status: number, readonly method: "GET" | "POST") {
@@ -33,6 +33,54 @@ export interface GitLabBotAccess {
   trust: GitLabTokenTrust;
   readSecret: ReadSecret;
   readOnly?: boolean;
+}
+
+function isValidationEndpoint(path: string): boolean {
+  return /^\/projects\/\d+\/merge_requests$/u.test(path) ||
+    /^\/projects\/\d+\/(?:issues|merge_requests)\/\d+\/(?:notes|discussions\/[a-zA-Z0-9_-]+\/notes)$/u.test(path);
+}
+
+function isValidationErrorBody(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const message = (value as { message?: unknown }).message;
+  if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  const fields = Object.values(message);
+  if (!fields.length || !fields.every(messages =>
+    Array.isArray(messages) && messages.length > 0 &&
+      messages.every(item => typeof item === "string" && item.trim().length > 0),
+  )) return false;
+  const details = fields.flat() as string[];
+  return !details.some(detail => /\b(?:already|exist(?:s|ed|ing)?|duplicate|conflict|taken)\b/iu.test(detail));
+}
+
+/**
+ * GitLab documents 401/403 as authentication/permission denials, 400 field
+ * validation errors as a machine-readable message map, and 422 as
+ * unprocessable (including validation failure in the MR API). We treat only
+ * these specific rejection semantics as non-applying. For 400/422, the
+ * endpoint and field-error JSON checks below are additional local guards; the
+ * exact body contract is not documented uniformly for these endpoints, and
+ * this is not a blanket GitLab transaction guarantee. Other POST failures
+ * stay ambiguous.
+ *
+ * @see https://docs.gitlab.com/api/rest/authentication/
+ * @see https://docs.gitlab.com/api/rest/troubleshooting/
+ * @see https://docs.gitlab.com/api/merge_requests/
+ * @see https://docs.gitlab.com/api/notes/
+ * @see https://docs.gitlab.com/api/discussions/
+ */
+async function writeRejection(path: string, response: Response): Promise<ProviderWriteRejected["code"] | undefined> {
+  if (response.status === 401) return "AUTHENTICATION_REJECTED";
+  if (response.status === 403) return "AUTHORIZATION_REJECTED";
+  const contentType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if ((response.status !== 400 && response.status !== 422) || !isValidationEndpoint(path) ||
+      contentType !== "application/json") return undefined;
+  try {
+    const body: unknown = await response.clone().json();
+    return isValidationErrorBody(body) ? "VALIDATION_REJECTED" : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** A trusted worker connection uses one resolved PAT for identity checks and requests. */
@@ -121,7 +169,9 @@ class GitLabConnection {
       signal: AbortSignal.timeout(15_000),
     });
     if (!response.ok) {
+      const rejected = method === "POST" ? await writeRejection(path, response) : undefined;
       await response.body?.cancel();
+      if (rejected) throw new ProviderWriteRejected(rejected);
       throw new GitLabHttpError(response.status, method);
     }
     return response;

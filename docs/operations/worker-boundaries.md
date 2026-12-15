@@ -85,6 +85,48 @@ pinned package are pending runtime verification.
   State can change between the late preflight and request handling; only the
   Git ref update has an exact old-OID comparison at the server. An unprovable
   submitted result remains `needs_attention` and keeps the repository fenced.
+- Separate failures before dispatch from the response to the submitted write.
+  A guard or preflight failure is not a provider rejection; it may clear only
+  the effect marker armed by that same attempt before dispatch. At the GitLab
+  POST boundary, treat HTTP 401 as `AUTHENTICATION_REJECTED` and HTTP 403 as
+  `AUTHORIZATION_REJECTED`: GitLab documents 401 for invalid or missing
+  authentication and 403 for requests that are not allowed (including
+  insufficient scope), so this policy treats those denials as unable to
+  authorize the mutation.
+  Treat HTTP 400 or 422 as
+  `VALIDATION_REJECTED` only for `POST /projects/:id/merge_requests`,
+  `POST /projects/:id/{issues,merge_requests}/:iid/notes`, or
+  `POST /projects/:id/{issues,merge_requests}/:iid/discussions/:discussion_id/notes`,
+  and only when the JSON response passes the worker's narrow field-error
+  predicate: `message` is an object whose values are non-empty arrays of
+  strings. GitLab documents 400 validation errors with a machine-readable
+  `message` field map, describes 422 as unprocessable, and identifies 422
+  validation failures in its merge request API; the REST API overview says
+  successful POST creation returns 201. This is the basis for treating only
+  that narrow combination as a rejected creation. The exact body contract is
+  not documented uniformly for these endpoints, and GitLab's API docs do not
+  provide a blanket transaction/rollback guarantee for arbitrary 400/422
+  responses. A validation-shaped body on another endpoint or an unstructured
+  error on an allowlisted endpoint is therefore ambiguous. Field messages
+  that indicate an existing resource, duplicate, or conflict also remain
+  ambiguous.
+  HTTP 409, other 4xx, 5xx, unrecognized gateway responses, timeouts, resets,
+  and malformed or otherwise unusable responses remain ambiguous. Do not log
+  or persist the provider body. The documented status and endpoint semantics
+  are described in GitLab's [REST authentication](https://docs.gitlab.com/api/rest/authentication/),
+  [REST troubleshooting](https://docs.gitlab.com/api/rest/troubleshooting/),
+  [merge request](https://docs.gitlab.com/api/merge_requests/),
+  [notes](https://docs.gitlab.com/api/notes/), and
+  [discussion](https://docs.gitlab.com/api/discussions/) APIs.
+- Settle a typed rejection in one attempt-owned settlement transaction. Lock
+  the job and publication, require the active `intent` and exact matching
+  `dispatching` effect, then clear that marker and set the publication to
+  `abandoned` while finishing the job. A mismatch or any failed update rolls
+  back the whole settlement. Without a confirmed push, the job is `failed`;
+  after a confirmed push, it is `needs_attention`. Keep confirmed SHAs,
+  review/reply IDs, completed steps, and cancellation metadata. An ambiguous
+  result keeps its marker and `ambiguous` outcome, so unrelated jobs remain
+  fenced until reconciliation or authorized repair.
 - Pin a checked candidate under a private per-job Git ref and store reply
   content in a worker-owned artifact on the same volume before committing
   intent. If a necessary local artifact cannot be read before dispatch, report

@@ -22,6 +22,16 @@ export class DeliveryError extends Error {
   }
 }
 
+export class ProviderWriteRejected extends Error {
+  constructor(readonly code:
+    | "AUTHENTICATION_REJECTED"
+    | "AUTHORIZATION_REJECTED"
+    | "VALIDATION_REJECTED") {
+    super(code);
+    this.name = "ProviderWriteRejected";
+  }
+}
+
 export interface ActorRef {
   sourceId: string;
   userId: number;

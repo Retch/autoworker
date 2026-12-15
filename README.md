@@ -155,4 +155,10 @@ webhook events independently.
 A `needs_attention` job with an unresolved dispatch retains its publication
 record and blocks other runs for the same repository. See
 [worker boundaries](docs/operations/worker-boundaries.md) for what to inspect
-before resolving one.
+before resolving one. A proven GitLab write rejection is settled against only
+the matching in-flight effect, so it no longer fences unrelated jobs; a job
+with a confirmed push remains `needs_attention` if a later draft or reply is
+rejected. Uncertain responses are never replayed or cleared automatically:
+they remain ambiguous and fenced until GitLab state is reconciled. The pilot
+guide maps definitive rejection reason codes to credential, permission, and
+operation-configuration checks.

@@ -296,8 +296,10 @@ describe("worker internal note context", () => {
       dispatching: null,
       outcome: "intent" as const,
     };
-    const executeSql = vi.fn(async (sql: string, values?: unknown[]) => sql.includes("FROM autoworker.publications")
-      ? { rows: [publication] } : { rows: [] });
+    const executeSql = vi.fn(async (sql: string, values?: unknown[]) =>
+      sql.includes("FROM autoworker.publications") ? { rows: [publication] }
+        : sql.includes("SET state = $3") ? { rows: [{ id: queuedJob.id }] }
+          : { rows: [] });
     const tx = { executeSql } as unknown as RuntimeTransaction;
     const store = { getJob: vi.fn(async () => queuedJob) };
     const attempt = {

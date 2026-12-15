@@ -1,11 +1,11 @@
 import { resolveConfig, type ResolvedBinding } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
 import {
-  armEffect, clearEffect, finishJob, inAttempt, readPublication, recordEffect,
+  armEffect, clearEffect, finishJob, finishRejectedEffect, inAttempt, readPublication, recordEffect,
   type Effect, type ObservedEffect, type PublicationRecord, type TerminalState,
 } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
-import type { DispatchWrite, Review } from "../providers/contracts.js";
+import { ProviderWriteRejected, type DispatchWrite, type Review } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { workerGit, type Worktrees } from "../runner/worktree.js";
 import { isBotReview } from "../workflows/review.js";
@@ -36,6 +36,8 @@ interface PublicationDependencies {
 }
 
 export class Publisher {
+  private readonly submittedRejections = new WeakMap<ProviderWriteRejected, Effect>();
+
   constructor(private readonly deps: PublicationDependencies) {}
 
   private async binding(job: JobRecord): Promise<ResolvedBinding> {
@@ -60,13 +62,12 @@ export class Publisher {
 
   private dispatch(attempt: AttemptRef, effect: Effect, preflight: () => Promise<void>): DispatchWrite {
     return async <T>(begin: () => Promise<T>) => {
-      let armingStarted = false;
+      let armed = false;
       let entered = false;
       let response: Promise<T> | undefined;
       const guard = this.deps.control.guardedDispatch({ ...attempt, effect: effect === "reply" ? "reply" : "repository" }, async () => {
         await preflight();
-        armingStarted = true;
-        const armed = await inAttempt(this.deps.store, attempt, (tx, job) => armEffect(tx, job, effect));
+        armed = await inAttempt(this.deps.store, attempt, (tx, job) => armEffect(tx, job, effect));
         if (!armed) throw new WriteDenied("RUN_CANCELLED");
       });
       try {
@@ -77,8 +78,17 @@ export class Publisher {
       } catch (error) {
         // Hold the repository lease through the submitted operation even if the
         // queue expires or the final DB transaction fails to commit afterward.
-        if (response) return await response;
-        if (armingStarted && !entered) {
+        if (response) {
+          try {
+            return await response;
+          } catch (submittedError) {
+            if (submittedError instanceof ProviderWriteRejected) {
+              this.submittedRejections.set(submittedError, effect);
+            }
+            throw submittedError;
+          }
+        }
+        if (armed && !entered) {
           await inAttempt(this.deps.store, attempt, (tx, job) => clearEffect(tx, job, effect), "settlement");
         }
         throw error;
@@ -251,16 +261,29 @@ export class Publisher {
         return this.finish(attempt, "succeeded", "PUBLICATION_COMPLETE", "confirmed");
       }
       if (attempt.signal.aborted) return "retry";
+      let selectedEffect: Effect | undefined;
       try {
         const binding = await this.binding(job);
         if (needPush) {
+          selectedEffect = "push";
           await this.push(attempt, job, binding, publication);
         } else if (needDraft) {
+          selectedEffect = "draft";
           await this.createDraft(attempt, job, binding, publication);
         } else {
+          selectedEffect = "reply";
           await this.reply(attempt, job, binding, publication);
         }
       } catch (error) {
+        if (error instanceof ProviderWriteRejected) {
+          const submittedEffect = this.submittedRejections.get(error);
+          if (selectedEffect && selectedEffect === submittedEffect && selectedEffect !== "push") {
+            this.submittedRejections.delete(error);
+            return finishRejectedEffect(
+              this.deps.store, attempt, selectedEffect, `PROVIDER_${error.code}`,
+            );
+          }
+        }
         const latest = await read();
         if (latest.publication?.dispatching) continue;
         if (error instanceof JobBlocked) {

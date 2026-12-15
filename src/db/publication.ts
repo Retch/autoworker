@@ -63,13 +63,15 @@ export async function inAttempt<T>(
   });
 }
 
-export async function readPublication(tx: RuntimeTransaction, jobId: string): Promise<PublicationRecord | null> {
+export async function readPublication(
+  tx: RuntimeTransaction, jobId: string, lock = false,
+): Promise<PublicationRecord | null> {
   const { rows: [publication] } = await tx.executeSql<PublicationRecord>(`
     SELECT bot_branch AS branch, target_branch AS target, expected_branch_sha AS "expectedSha",
            candidate_sha AS "candidateSha", pushed_sha AS "pushedSha", review_iid::float8 AS "reviewIid",
            review_url AS "reviewUrl", reply_marker AS "replyMarker", reply_note_id::float8 AS "replyNoteId",
            review_head_sha AS "reviewHeadSha", dispatching, outcome
-    FROM autoworker.publications WHERE job_id = $1
+    FROM autoworker.publications WHERE job_id = $1${lock ? " FOR UPDATE" : ""}
   `, [jobId]);
   return publication ?? null;
 }
@@ -118,6 +120,35 @@ export async function clearEffect(tx: RuntimeTransaction, job: JobRecord, effect
     UPDATE autoworker.publications SET dispatching = NULL, updated_at = clock_timestamp()
     WHERE job_id = $1 AND dispatching = $2
   `, [job.id, effect]);
+}
+
+/**
+ * Settle only a typed rejection of the currently armed request. Marker removal
+ * and both terminal outcomes share the attempt's settlement transaction.
+ */
+export async function finishRejectedEffect(
+  store: RuntimeStore, attempt: AttemptRef, effect: Effect, reason: string,
+): Promise<TerminalState> {
+  return inAttempt(store, attempt, async (tx, job) => {
+    if (job.terminalAt || (job.state !== "publishing" && job.state !== "cancel_requested")) {
+      throw new Error("The rejected publication is no longer active.");
+    }
+    const publication = await readPublication(tx, job.id, true);
+    if (!publication || publication.outcome !== "intent" || publication.dispatching !== effect) {
+      throw new Error("The rejected write does not match the active publication effect.");
+    }
+    const { rows } = await tx.executeSql(`
+      UPDATE autoworker.publications
+      SET dispatching = NULL, outcome = 'abandoned', updated_at = clock_timestamp()
+      WHERE job_id = $1 AND outcome = 'intent' AND dispatching = $2
+      RETURNING job_id
+    `, [job.id, effect]);
+    if (rows.length !== 1) throw new Error("The rejected write effect changed before settlement.");
+
+    return finishJob(
+      tx, job, publication.pushedSha ? "needs_attention" : "failed", reason,
+    );
+  }, "settlement");
 }
 
 export type ObservedEffect =
@@ -189,10 +220,12 @@ export async function finishJob(
       UPDATE autoworker.publications SET outcome = $2, updated_at = clock_timestamp() WHERE job_id = $1
     `, [job.id, publication]);
   }
-  await tx.executeSql(`
+  const updated = await tx.executeSql(`
     UPDATE autoworker.jobs SET state = $3, reason_code = $4, terminal_at = clock_timestamp(),
         check_result = COALESCE(check_result, 'not_run')
     WHERE id = $1 AND attempt_id IS NOT DISTINCT FROM $2::uuid AND terminal_at IS NULL
+    RETURNING id
   `, [job.id, job.attemptId, state, reasonCode]);
+  if (updated.rows.length !== 1) throw new Error("The job outcome could not be settled.");
   return state;
 }
