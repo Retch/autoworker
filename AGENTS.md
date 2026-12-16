@@ -6,6 +6,46 @@ Use English for all project artifacts, including documentation, agent instructio
 
 Store approved implementation plans in `docs/plans/` using `YYYY-MM-DD-<topic>.md`. Keep plans under version control.
 
+## Keep it simple and maintainable
+
+Human readability and maintainability are primary design goals.
+
+- Prefer the simplest solution that satisfies the actual requirements.
+- Favor explicit control flow and descriptive names over clever code.
+- Keep business rules in one place and avoid duplicated decisions.
+- Introduce abstractions only when they solve a concrete problem.
+- Avoid speculative features, unnecessary layers and premature optimization.
+- Keep tests readable, with minimal mocking and realistic scenarios.
+- Prefer small, incremental changes over large rewrites.
+- Never sacrifice correctness, security or reliable recovery for simplicity.
+
+Before adding complexity, ask whether a new maintainer could understand,
+debug and safely modify the solution without knowing the entire system.
+
+Apply these principles to implementation, planning and code reviews.
+
+## Keep reviews pragmatic
+
+Code reviews must actively prevent overengineering.
+
+- Prioritize concrete, reproducible problems and realistic failure scenarios.
+- Consider both the likelihood and impact of a potential failure.
+- Distinguish required fixes from optional improvements.
+- Do not treat hypothetical edge cases as blockers without a credible
+  failure path and meaningful consequences.
+- Consider the maintenance cost of every proposed fix.
+- Prefer simplifying existing logic over adding another defensive layer.
+- Do not introduce complexity solely to satisfy a review finding.
+- Preserve essential security, correctness and recovery guarantees.
+- Explicitly recommend leaving code unchanged when additional complexity
+  outweighs the expected benefit.
+
+A review with no findings is a valid outcome. Do not invent improvements
+or repeatedly expand the scope of an already resolved issue.
+
+The goal is a reliable, understandable and maintainable system,
+not a system that anticipates every conceivable failure.
+
 ## Preserve the provider abstraction
 
 GitLab is the only production provider in V1. Preserve the provider abstraction
