@@ -83,8 +83,12 @@ pinned package are pending runtime verification.
   reconciliation. Job reason codes are fixed diagnostic identifiers only:
   never put note bodies, prompts, credentials, or provider response payloads
   in them.
-- For a review fix, enqueue the matched comment binding as `NewJob.bindingId`
-  and pass the live implementation generation as `NewJob.approvalId`. Use
+- For every eligible `handle_feedback` comment, check whether the linked
+  implementation has a live approval. Enqueue the matched comment binding as
+  `NewJob.bindingId`. With approval, queue `follow_up` with that generation as
+  `NewJob.approvalId`; the configured approval delay and cancellation rules
+  apply even to questions. Without approval, queue a read-only `reply`.
+  A `reply` workflow always queues read-only work and skips this lookup. Use
   `approvalScope` and `findApproval` on the linked implementation binding
   under the item lock, using the accepted event timestamp to reject comments
   older than that approval. Load the runner profile from the accepted comment
@@ -168,10 +172,21 @@ pinned package are pending runtime verification.
   intent. If a necessary local artifact cannot be read before dispatch, report
   its absence separately. A stopped attempt with no armed write has no unknown
   remote effect. Report an unconfirmed runner shutdown separately from either.
-- Mention commands start with `@autoworker explain` or `@autoworker fix`.
-  Unadorned comments are evaluated only on linked bot MRs. The event consumer
-  and worker check the current note author and body; edited notes do not grant
-  consent. Replies use the original discussion when available.
+- Only linked issue comments require a leading `@autoworker` token
+  (case-insensitive, followed by whitespace or end of text). Linked open bot
+  MRs accept feedback without a mention. The event consumer and worker verify
+  the note author and body; edited notes do not grant consent. No keyword,
+  including `explain` or `fix`, selects the agent's permissions.
+- One fresh ACP session uses the checkout, work item, comment position and
+  public thread to answer, request clarification or make a clear requested
+  change. Read-only sessions have no edit or shell tools. Previously queued
+  `clarify` jobs run read-only; the old `reply_template` field is ignored.
+  Recovery resumes a saved publication without starting another session.
+- The worker quotes the model reply, suppresses mentions and stages it for
+  the original discussion. Without a diff, only the reply is published.
+  With edits, the worker appends the candidate SHA and sends the reply only
+  after configured checks pass and the push is confirmed. A failed check
+  stages no reply. An unconfirmed push blocks the reply during recovery too.
 
 ## Worker attempt lifecycle and cleanup
 

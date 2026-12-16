@@ -75,7 +75,6 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
     noteId: null,
     commentActorId: null,
     commentBodySha: null,
-    replyTemplate: null,
     action: "implement",
     notBefore: new Date("2026-12-01T10:00:00Z"),
     state: "publishing",

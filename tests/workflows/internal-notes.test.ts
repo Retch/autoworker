@@ -6,7 +6,7 @@ import type { InboxDelivery, RuntimeTransaction } from "../../src/db/store.js";
 import { botBranch } from "../../src/db/publication.js";
 import type { NormalizedEvent, Review, ThreadNote } from "../../src/providers/contracts.js";
 import { enqueueReviewTask } from "../../src/workflows/review.js";
-import { resolvedConfig } from "../support/fixtures.js";
+import { normalizedIssueCommentEvent, resolvedConfig } from "../support/fixtures.js";
 
 const approvalSpies = vi.hoisted(() => ({
   applyRevocation: vi.fn(),
@@ -183,7 +183,7 @@ function setup(
   return { tx, dependencies, delivery, accepted, current, receiptWrites, jobs, queueCalls, provider, providers };
 }
 
-describe("internal comment workflow guards", () => {
+describe("comment workflow guards and routing", () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -318,15 +318,45 @@ describe("internal comment workflow guards", () => {
     expect(state.queueCalls).toHaveLength(0);
   });
 
-  it("processes a public API explain note as an answer-only reply on its original thread", async () => {
-    const body = "@autoworker explain the current behavior";
+  it.each([
+    ["Please fix this", false],
+    ["Please ask @autoworker", false],
+    ["@autoworker-other fix this", false],
+    ["  @AutoWorker\nCould you simplify this?", true],
+    ["@autoworker explain the linked change", true],
+  ] as const)("requires a leading standalone mention on issues: %s", async (body, accepted) => {
     const state = setup(body, false);
+    const { actor, occurredAt, comment } = commentEvent(body);
+    const event = normalizedIssueCommentEvent({
+      sourceId: source.id, projectId: source.projectId, actor, occurredAt, comment,
+      workItem: { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: 2 },
+    });
+    const result = await enqueueReviewTask(
+      state.dependencies as never, state.tx, state.delivery, feedbackBinding, event,
+      state.accepted, state.current, new AbortController().signal,
+    );
+    if (accepted) {
+      expect(result).toEqual({ state: "processed" });
+      expect(state.jobs[0]).toMatchObject({ action: "follow_up", comment: { subject: "work_item", noteId: 81 } });
+    } else {
+      expect(result).toEqual({ state: "ignored", reasonCode: "NO_MENTION" });
+      expect(state.receiptWrites).toHaveLength(0);
+      expect(state.jobs).toHaveLength(0);
+    }
+  });
+
+  it("keeps a reply workflow read-only even for an explicit fix request", async () => {
+    const body = "@autoworker fix this";
+    const state = setup(body, false);
+    const replyBinding: ResolvedBinding = {
+      ...feedbackBinding, workflow: { ...feedbackBinding.workflow, action: { type: "reply" } },
+    };
 
     const result = await enqueueReviewTask(
       state.dependencies as never,
       state.tx,
       state.delivery,
-      feedbackBinding,
+      replyBinding,
       commentEvent(body),
       state.accepted,
       state.current,
@@ -345,8 +375,13 @@ describe("internal comment workflow guards", () => {
     expect(approvalSpies.findApproval).not.toHaveBeenCalled();
   });
 
-  it("queues an authorized fix as a follow-up against the approved linked work item", async () => {
-    const body = "@autoworker fix change the implementation";
+  it.each([
+    "@autoworker fix change the implementation",
+    "@autoworker explain the current behavior",
+    "Why does this happen?",
+    "Change looks good to me.",
+    "Could we handle empty input here?",
+  ])("selects follow-up capabilities by approval regardless of wording: %s", async body => {
     const state = setup(body, false);
 
     await expect(enqueueReviewTask(
@@ -370,7 +405,7 @@ describe("internal comment workflow guards", () => {
     expect(state.queueCalls).toHaveLength(1);
   });
 
-  it("turns an unapproved fix into an approval-required reply, not a writer job", async () => {
+  it("uses a read-only model reply for an unapproved change request", async () => {
     const body = "@autoworker fix change the implementation";
     const state = setup(body, false);
     approvalSpies.findApproval.mockResolvedValueOnce(undefined);
@@ -389,13 +424,13 @@ describe("internal comment workflow guards", () => {
     expect(state.jobs[0]).toMatchObject({
       action: "reply",
       approvalId: undefined,
-      replyTemplate: "approval_required",
     });
+    expect(state.jobs[0]).not.toHaveProperty("replyTemplate");
     expect(approvalSpies.liveApproval).not.toHaveBeenCalled();
     expect(state.queueCalls).toHaveLength(1);
   });
 
-  it("queues ambiguous feedback as a clarification and de-duplicates receipt replays", async () => {
+  it("passes ambiguous feedback to the approved agent and de-duplicates receipt replays", async () => {
     const body = "@autoworker please do the thing";
     const state = setup(body, false);
 
@@ -409,7 +444,7 @@ describe("internal comment workflow guards", () => {
       state.current,
       new AbortController().signal,
     )).resolves.toEqual({ state: "processed" });
-    expect(state.jobs[0]).toMatchObject({ action: "clarify", reviewIid: 13 });
+    expect(state.jobs[0]).toMatchObject({ action: "follow_up", reviewIid: 13 });
 
     const duplicate = setup("@autoworker explain this", false, { duplicateReceipt: true });
     await expect(enqueueReviewTask(

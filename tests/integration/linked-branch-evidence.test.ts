@@ -98,7 +98,7 @@ describeDatabase("PostgreSQL linked branch evidence", () => {
       workItemSourceId: sourceId, workItemProjectKey: workItemProjectKey(repositoryKey), workItemIid: 17,
       repositorySourceId: sourceId, repositoryKey, reviewIid: ownReviewIid,
       commentSubject: null, noteId: null, commentActorId: null, commentBodySha: null,
-      replyTemplate: null, action, notBefore: new Date(), state: "publishing",
+      action, notBefore: new Date(), state: "publishing",
       reasonCode: null, attemptId, startedAt: new Date(), runnerStartedAt: new Date(),
       cancelRequestedAt: null, runnerStoppedAt: new Date(), completedSteps: [],
       checkResult: "passed", createdAt: new Date(), terminalAt: null,

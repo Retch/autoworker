@@ -87,8 +87,7 @@ export interface NewJob {
   repositoryKey: string;
   reviewIid?: number;
   comment?: { subject: "work_item" | "review"; noteId: number; actorId: number; bodySha: string };
-  replyTemplate?: "approval_required";
-  action: "implement" | "follow_up" | "reply" | "clarify";
+  action: "implement" | "follow_up" | "reply";
   notBefore: Date;
 }
 
@@ -130,7 +129,9 @@ export interface ApprovalRecord {
 const runLockKey = "hashtextextended(($1::uuid)::text, 52499714)";
 const repositoryLockKey = "hashtextextended($1::text, 52499716)";
 
-export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "comment" | "replyTemplate"> {
+export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "comment" | "action"> {
+  /** Previously queued clarification jobs run with reply-only permissions. */
+  action: NewJob["action"] | "clarify";
   id: string;
   configRevision: string;
   deliveryId: string | null;
@@ -140,7 +141,6 @@ export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "co
   noteId: number | null;
   commentActorId: number | null;
   commentBodySha: string | null;
-  replyTemplate: "approval_required" | null;
   state: JobState;
   reasonCode: string | null;
   attemptId: string | null;
@@ -168,7 +168,7 @@ const jobColumns = `
   work_item_iid::text AS "workItemIid", repository_source_id AS "repositorySourceId",
   repository_key AS "repositoryKey", review_iid::text AS "reviewIid",
   comment_subject AS "commentSubject", note_id::text AS "noteId", action,
-  comment_actor_id::text AS "commentActorId", comment_body_sha AS "commentBodySha", reply_template AS "replyTemplate",
+  comment_actor_id::text AS "commentActorId", comment_body_sha AS "commentBodySha",
   not_before AS "notBefore", state, reason_code AS "reasonCode", attempt_id AS "attemptId",
   started_at AS "startedAt", runner_started_at AS "runnerStartedAt", cancel_requested_at AS "cancelRequestedAt",
   runner_stopped_at AS "runnerStoppedAt", completed_steps AS "completedSteps",
@@ -304,8 +304,8 @@ export class RuntimeStore implements RevisionPointerStore {
         (id, delivery_id, config_revision, approval_id, binding_id,
          work_item_source_id, work_item_project_key, work_item_iid,
          repository_source_id, repository_key, review_iid, comment_subject, note_id, action, not_before,
-         comment_actor_id, comment_body_sha, reply_template)
-      SELECT $1, id, config_revision, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+         comment_actor_id, comment_body_sha)
+      SELECT $1, id, config_revision, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
       FROM autoworker.deliveries WHERE id = $2 AND state = 'pending'
         AND ($3::uuid IS NULL OR EXISTS (
           SELECT 1 FROM autoworker.approval_generations a
@@ -318,7 +318,7 @@ export class RuntimeStore implements RevisionPointerStore {
       randomUUID(), deliveryId, input.approvalId ?? null, input.bindingId, input.workItemSourceId,
       input.workItemProjectKey, input.workItemIid, input.repositorySourceId, input.repositoryKey,
       input.reviewIid ?? null, input.comment?.subject ?? null, input.comment?.noteId ?? null, input.action, input.notBefore,
-      input.comment?.actorId ?? null, input.comment?.bodySha ?? null, input.replyTemplate ?? null,
+      input.comment?.actorId ?? null, input.comment?.bodySha ?? null,
     ]);
     const row = result.rows[0];
     if (!row) throw new Error("The delivery is not pending or its approval does not match the job.");

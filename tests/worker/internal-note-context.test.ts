@@ -78,7 +78,6 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
     noteId: 81,
     commentActorId: 17,
     commentBodySha: commentDigest(body),
-    replyTemplate: null,
     action: "reply",
     notBefore: new Date("2026-12-01T10:00:00Z"),
     state: "running",

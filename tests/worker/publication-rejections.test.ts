@@ -74,7 +74,6 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
     noteId: 77,
     commentActorId: 17,
     commentBodySha: commentDigest("Please update this."),
-    replyTemplate: null,
     action: "follow_up",
     notBefore: new Date("2026-12-01T10:00:00Z"),
     state: "publishing",

@@ -13,14 +13,14 @@ flowchart LR
     API -->|"current provider state"| EVT
     DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
     W -->|"before linked coding: verify MR and source branch against stored head"| API
-    W -->|"ACP stdio; no PAT or database secrets"| ACP["OpenCode ACP child"]
-    ACP -->|"worktree result"| W
+    W -->|"ACP stdio; feedback permissions set by workflow and approval"| ACP["OpenCode ACP child"]
+    ACP -->|"implementation or one feedback reply with optional edits"| W
     W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
     CHECK -->|"candidate and passed / failed / not_run"| W
     W -->|"save one publication intent before writes"| DB
     DB -->|"intent, cancellation state and verified branch owner before draft submission"| W
     W -->|"live withdrawal: revoke the observed generation even during manual cancellation"| DB
-    W -->|"final guard; non-forced push, draft MR, or thread reply"| API
+    W -->|"guard each write; confirm any required push before draft or thread reply"| API
     CANCEL["jobs cancel"] --> DB
     DB -->|"poll cancellation; deny new writes after withdrawal"| W
     W -->|"startup / periodic settled recovery"| REC["Worker reconciliation"]
@@ -48,7 +48,29 @@ permissions, or live model execution have been verified.
 
 A fresh implementation with no changes finishes without a publication intent or empty draft. A verified pending branch with no new changes still checks its confirmed head and may be adopted for draft creation only after that check passes or is explicitly `not_run`.
 
+### Review feedback
+
+With a matching feedback workflow, authorized users can comment directly on an
+open merge request created and linked by Autoworker. On the linked issue, start
+the comment with `@autoworker` followed by whitespace or the end of the comment.
+Internal, edited, system and bot notes do not trigger work.
+
+One OpenCode session reads the comment, public discussion and checkout. It
+answers questions, asks for clarification or makes a requested change and
+summarizes it. For example, “Why do we use a loop?” calls for an explanation;
+“Please handle empty input here” asks for an edit. `explain` and `fix` are
+ordinary words, not commands or permission controls.
+
+`handle_feedback` enables editing only with live implementation approval on
+the linked issue. This applies even to questions. Without that approval, or
+with a `reply` workflow, the agent can only read and respond. With no diff,
+the worker posts the answer directly. With a diff, it runs any configured
+check, pushes to the same MR branch and confirms the push before posting the
+summary and commit SHA in the original discussion.
+
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
+
+### Execution and cancellation
 
 Autoworker V1 routes authorized GitLab issue and review events to a single
 OpenCode ACP worker. Changes go to a bot branch and draft merge request for

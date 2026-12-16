@@ -33,6 +33,15 @@ export interface PrepareRunInput {
   readModelKey(providerId: string): string | undefined | Promise<string | undefined>;
 }
 
+function feedbackReply(output: string, candidateSha: string | null): string {
+  // Quote every line to prevent GitLab quick actions and suppress model-generated mentions.
+  const text = output.trim().slice(0, 12000).replaceAll("@", "@\u200B");
+  const answer = text ? text.split(/\r\n?|\n/u).map(line => `> ${line}`).join("\n") : "";
+  if (!candidateSha) return answer || "I could not produce an answer from the available context.";
+  // The publisher only sends this artifact after confirming the candidate on the remote.
+  return [answer, `Pushed \`${candidateSha}\`.`].filter(Boolean).join("\n\n");
+}
+
 /** Prepare local artifacts and return a single decision; publication remains the caller's responsibility. */
 export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
   const { job, attempt, binding, snapshot, resolved, store, providers, worktrees, control } = input;
@@ -73,11 +82,7 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
     let replyBody: string | null = null;
     const adoptedReview = pending?.review;
 
-    if (!adoptedReview && job.action === "clarify") {
-      replyBody = "Could you clarify what you need? Use `@autoworker explain …` for an answer or `@autoworker fix …` to request a change.";
-    } else if (!adoptedReview && job.replyTemplate === "approval_required") {
-      replyBody = "I did not make changes. A fix needs a live implementation approval on the linked work item and an enabled feedback workflow.";
-    } else if (!adoptedReview) {
+    if (!adoptedReview) {
       const base = review
         ? await worktrees.fetchBase(repository, {
             reviewIid: review.ref.iid,
@@ -132,17 +137,9 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
         }
         await inAttempt(store, attempt, (tx, current) => recordStep(tx, current,
           checkResult === "not_run" ? "changes_inspected" : "check_completed", checkResult));
-        if (job.action === "follow_up") {
-          replyBody = candidateSha ? "I pushed the requested update to this merge request."
-            : "I inspected the current merge request and found no changes to publish.";
-        }
         if (checkResult === "failed") return { kind: "finish", state: "failed", reason: "CHECK_FAILED" };
-      } else {
-        // Quote model output so it cannot issue GitLab quick actions; suppress model-generated mentions.
-        const answer = result.output.trim().slice(0, 12000).replaceAll("@", "@\u200B");
-        replyBody = answer ? answer.split(/\r\n?|\n/u).map(line => `> ${line}`).join("\n")
-          : "I could not produce an answer from the available context.";
       }
+      if (marker) replyBody = feedbackReply(result.output, candidateSha);
     }
 
     monitor.signal.throwIfAborted();

@@ -77,7 +77,7 @@ interface ScenarioOptions {
   check?: [string, ...string[]];
   checkPass?: boolean;
   modelOutput?: string;
-  replyTemplate?: JobRecord["replyTemplate"];
+  commentBody?: string;
   checkError?: RunnerError;
   publication?: PublicationRecord | null;
   initialState?: JobRecord["state"];
@@ -87,7 +87,8 @@ interface ScenarioOptions {
 }
 
 async function runScenario(options: ScenarioOptions) {
-  const isReviewAction = options.action === "follow_up" || options.action === "reply" || options.action === "clarify";
+  const isReviewAction = options.action !== "implement";
+  const note = { ...originalNote, body: options.commentBody ?? originalNote.body };
   const currentJob = job({
     state: options.initialState ?? "running",
     terminalAt: options.terminal ? new Date("2026-12-01T10:01:00Z") : null,
@@ -96,12 +97,11 @@ async function runScenario(options: ScenarioOptions) {
     approvalId: options.action === "follow_up" || options.action === "implement"
       ? "00000000-0000-4000-8000-000000000013" : null,
     action: options.action,
-    replyTemplate: options.replyTemplate ?? null,
     reviewIid: isReviewAction ? botReviewRecord.ref.iid : null,
     commentSubject: isReviewAction ? "review" : null,
     noteId: isReviewAction ? originalNote.id : null,
     commentActorId: isReviewAction ? 17 : null,
-    commentBodySha: isReviewAction ? commentDigest(originalNote.body) : null,
+    commentBodySha: isReviewAction ? commentDigest(note.body) : null,
   });
   const implementation = binding({
     workflow: workflow({ action: { type: "implement", ...(options.check ? { check: options.check } : {}) } }),
@@ -183,7 +183,7 @@ async function runScenario(options: ScenarioOptions) {
     repositoryAccess: vi.fn(async () => ({ defaultBranch: "main", credential: {} })),
     findOpenReviewByBranch: vi.fn(async () => selectedReview),
     findOrReplyToThread: vi.fn(async (_source, _ref, operation: ThreadOperation) => {
-      if (operation.kind === "load") return { kind: "thread", thread: originalThread, note: originalNote };
+      if (operation.kind === "load") return { kind: "thread", thread: { ...originalThread, notes: [note] }, note };
       return options.alreadyAnswered ? { kind: "reply", note: originalNote } : { kind: "reply_not_found" };
     }),
   };
@@ -296,9 +296,14 @@ describe("review worker orchestration", () => {
   });
 
   it("prepares a follow-up against the same MR head and records its original thread reply marker", async () => {
-    const state = await runScenario({ action: "follow_up", changedSha: candidateSha });
+    const state = await runScenario({
+      action: "follow_up", changedSha: candidateSha, check: ["verify"],
+      modelOutput: "Added the empty-input guard.\n/merge\n@team",
+    });
 
     expect(state.result).toBe("succeeded");
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(runCheck).toHaveBeenCalledOnce();
     expect(state.worktrees.fetchBase).toHaveBeenCalledWith(
       { source }, { reviewIid: botReviewRecord.ref.iid, expectedSha: sha },
     );
@@ -307,7 +312,9 @@ describe("review worker orchestration", () => {
     expect(state.insertedIntent[0][4]).toBe(candidateSha);
     expect(state.insertedIntent[0][6]).toBe(botReviewRecord.ref.iid);
     expect(state.insertedIntent[0][9]).toMatch(/^reply:/u);
-    expect(state.worktrees.stageReply).toHaveBeenCalledOnce();
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith(
+      { source }, expect.any(String), `> Added the empty-input guard.\n> /merge\n> @\u200Bteam\n\nPushed \`${candidateSha}\`.`,
+    );
     expect(publisherMock.resume).toHaveBeenCalledOnce();
   });
 
@@ -461,31 +468,42 @@ describe("review worker orchestration", () => {
     expect(state.monitorStop).toHaveBeenCalledOnce();
   });
 
-  it("uses the clarification template without ACP or checkout", async () => {
-    const state = await runScenario({ action: "clarify" });
+  it.each([
+    ["@autoworker explain why we use a loop", "The loop preserves insertion order."],
+    ["Can we change this?", "Which ordering do you want to change?"],
+  ])("returns the model reply without pushing when approved feedback has no diff: %s", async (commentBody, modelOutput) => {
+    const state = await runScenario({ action: "follow_up", commentBody, modelOutput, check: ["verify"] });
 
     expect(state.result).toBe("succeeded");
-    expect(runAgent).not.toHaveBeenCalled();
-    expect(commitChanges).not.toHaveBeenCalled();
-    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "code", task: expect.stringContaining(commentBody),
+    }), expect.any(AbortSignal));
+    expect(runCheck).not.toHaveBeenCalled();
     expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
-    expect(state.worktrees.stageReply).toHaveBeenCalledWith(
-      { source }, expect.any(String),
-      "Could you clarify what you need? Use `@autoworker explain …` for an answer or `@autoworker fix …` to request a change.",
-    );
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith({ source }, expect.any(String), `> ${modelOutput}`);
+    expect(state.insertedIntent[0][4]).toBeNull();
+    expect(state.insertedIntent[0][9]).toMatch(/^reply:/u);
+  });
+
+  it.each(["reply", "clarify"] as const)("keeps %s jobs read-only and lets the model explain missing approval", async action => {
+    const modelOutput = "Updating the loop requires approval on the linked issue.";
+    const state = await runScenario({ action, commentBody: "@autoworker fix the loop", modelOutput });
+
+    expect(state.result).toBe("succeeded");
+    expect(runAgent).toHaveBeenCalledOnce();
+    expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "answer", task: expect.stringContaining("implementation approval"),
+    }), expect.any(AbortSignal));
+    expect(commitChanges).not.toHaveBeenCalled();
+    expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith({ source }, expect.any(String), `> ${modelOutput}`);
     expect(state.insertedIntent).toHaveLength(1);
   });
 
-  it("uses the approval-required template without starting a writer", async () => {
-    const state = await runScenario({ action: "reply", replyTemplate: "approval_required" });
-
-    expect(state.result).toBe("succeeded");
-    expect(runAgent).not.toHaveBeenCalled();
-    expect(commitChanges).not.toHaveBeenCalled();
-    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
-    expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
-    expect(state.worktrees.stageReply).toHaveBeenCalledOnce();
-    expect(state.insertedIntent).toHaveLength(1);
+  it("reports the pushed commit even when the agent returns no summary", async () => {
+    const state = await runScenario({ action: "follow_up", changedSha: candidateSha, modelOutput: " " });
+    expect(state.worktrees.stageReply).toHaveBeenCalledWith({ source }, expect.any(String), `Pushed \`${candidateSha}\`.`);
   });
 
   it("does not start ACP or create intent when the reply marker already exists", async () => {
