@@ -100,7 +100,10 @@ pinned package are pending runtime verification.
   fast-forward from an unexpected rewind, or a new ref after an unexpected
   deletion, is therefore rejected. The hook records its own proven
   pre-submission head rejection in a worker-owned file; recovery reports that
-  conflict without treating it as an unknown push. The worktree cannot
+  conflict without treating it as an unknown push. For this single-ref push,
+  empty hook input means Git omitted the update (local non-fast-forward or
+  already up to date). The hook refuses it before submission rather than
+  claiming ownership of the remote head. The worktree cannot
   configure or replace the hook.
 - Freeze the candidate before running checks. Launch the configured argv in
   its own process group as UID/GID 12001, without the model key, GitLab PAT,

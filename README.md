@@ -75,7 +75,9 @@ Autoworker retains the confirmed branch identity. A newly approved implementatio
 may continue from that branch after verifying its ownership and exact remote
 head. Before submitting a draft, the worker verifies the stored branch owner,
 target and confirmed push SHA, including after a restart. Autoworker never
-automatically overwrites an unexpected branch state.
+automatically overwrites an unexpected branch state. If Git rejects a
+non-fast-forward locally, the worker reports a branch conflict without
+blocking unrelated jobs for the repository.
 Before a new push or draft, the worker checks every open review on the exact bot
 source branch in the configured project, regardless of target branch or author.
 Any match blocks a push that expects an unused branch or the creation of a new
