@@ -83,6 +83,7 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
     startedAt: new Date("2026-12-01T10:00:00Z"),
     runnerStartedAt: new Date("2026-12-01T10:00:00Z"),
     cancelRequestedAt: null,
+    cancelReasonCode: null,
     runnerStoppedAt: new Date("2026-12-01T10:01:00Z"),
     completedSteps: ["pushed"],
     checkResult: "passed",
@@ -1390,6 +1391,7 @@ describe("publication rejection settlement", () => {
         onReject: () => {
           holder.fixture!.state.job.state = "cancel_requested";
           holder.fixture!.state.job.reasonCode = "MANUAL_CANCEL";
+          holder.fixture!.state.job.cancelReasonCode = "MANUAL_CANCEL";
           holder.fixture!.state.job.cancelRequestedAt = cancellationRequestedAt;
         },
       },
@@ -1402,6 +1404,7 @@ describe("publication rejection settlement", () => {
     expect(fixture.state.job).toMatchObject({
       state: "cancelled",
       reasonCode: "MANUAL_CANCEL",
+      cancelReasonCode: "MANUAL_CANCEL",
       cancelRequestedAt: cancellationRequestedAt,
     });
     expect(fixture.state.publication).toMatchObject({ outcome: "abandoned", dispatching: null });
@@ -1425,6 +1428,7 @@ describe("publication rejection settlement", () => {
         onReject: () => {
           holder.fixture!.state.job.state = "cancel_requested";
           holder.fixture!.state.job.reasonCode = "MANUAL_CANCEL";
+          holder.fixture!.state.job.cancelReasonCode = "MANUAL_CANCEL";
           holder.fixture!.state.job.cancelRequestedAt = cancellationRequestedAt;
         },
       },
@@ -1437,6 +1441,7 @@ describe("publication rejection settlement", () => {
     expect(fixture.state.job).toMatchObject({
       state: "needs_attention",
       reasonCode: "PROVIDER_VALIDATION_REJECTED",
+      cancelReasonCode: "MANUAL_CANCEL",
       cancelRequestedAt: cancellationRequestedAt,
       runnerStoppedAt: new Date("2026-12-01T10:01:00Z"),
       completedSteps: ["pushed"],

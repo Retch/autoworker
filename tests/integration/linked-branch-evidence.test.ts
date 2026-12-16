@@ -100,7 +100,7 @@ describeDatabase("PostgreSQL linked branch evidence", () => {
       commentSubject: null, noteId: null, commentActorId: null, commentBodySha: null,
       action, notBefore: new Date(), state: "publishing",
       reasonCode: null, attemptId, startedAt: new Date(), runnerStartedAt: new Date(),
-      cancelRequestedAt: null, runnerStoppedAt: new Date(), completedSteps: [],
+      cancelRequestedAt: null, cancelReasonCode: null, runnerStoppedAt: new Date(), completedSteps: [],
       checkResult: "passed", createdAt: new Date(), terminalAt: null,
     } satisfies JobRecord;
     const publication = {

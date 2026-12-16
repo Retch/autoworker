@@ -178,7 +178,7 @@ lingering if your host policy permits it. The shipped units start on demand.
 ### Readiness and startup ownership
 
 Dispatcher retries the database connection, applies runtime migrations
-001–007 under the runtime migration lock, starts pg-boss as its migration owner,
+001–008 under the runtime migration lock, starts pg-boss as its migration owner,
 configures the event/dead-letter/run queues, and grants worker access,
 including access to the pending bot-branch ownership table. These grants are
 established before the dispatcher starts event consumers or binds HTTP.
@@ -205,14 +205,19 @@ implementation and follow-up jobs even when no template was set. Existing
 jobs keep their actions and approvals. Queued `reply` and `clarify` jobs
 without a prepared publication now use a read-only OpenCode session.
 
-### Upgrade to linked branch evidence and single-session feedback
+Migration 008 adds `jobs.cancel_reason_code`. It copies known cancellation
+reasons from `reason_code` for `cancel_requested` and `cancelled` jobs with
+a recorded request time. If an earlier version already replaced the reason
+with a terminal diagnostic, `cancelReasonCode` remains null.
 
-For an upgrade that includes migration 006 or 007, pause webhook intake and stop the
+### Coordinated runtime upgrade
+
+For an upgrade that includes migration 006, 007 or 008, pause webhook intake and stop the
 worker before changing versions. Resolve or record every armed publication,
 then back up PostgreSQL, the worker runtime volume, the config repository, and
 the skill store together. Deploy matching dispatcher and worker versions. The
 dispatcher is the sole runtime migration owner: start it to apply migrations
-001–007 and pg-boss changes, verify `/readyz`, then start the matching worker.
+001–008 and pg-boss changes, verify `/readyz`, then start the matching worker.
 Do not run a second migration owner or start an older worker against the new
 schema.
 
@@ -304,7 +309,7 @@ Use `aw_admin jobs list --output json` and `jobs get <id>` through the same
 wrapper. List returns up to 50 job records without publication details; pass
 its `nextCursor` as `--before`. `jobs get` returns `{ job, publication }` from
 one repeatable-read snapshot; `publication` is null before an intent exists.
-Inspect `job.state`, `reasonCode`,
+Inspect `job.state`, `reasonCode`, `cancelReasonCode`,
 `cancelRequestedAt`, `runnerStartedAt`, `runnerStoppedAt`, `completedSteps`,
 and `checkResult` (`passed`, `failed`, or `not_run`) separately from the
 publication fields `branch`, `target`, `expectedSha`, `candidateSha`,
@@ -324,15 +329,13 @@ Approval withdrawal revokes a generation; an incompatible binding change
 cancels jobs affected by that binding. Re-approval creates a distinct
 generation and does not resume a cancelled attempt.
 
-Use `cancelRequestedAt` to see when cancellation was first requested. Interpret
-`reasonCode` according to the job state:
-
-- `cancel_requested` or `cancelled`: the first cancellation reason, such as
-  `MANUAL_CANCEL`, `APPROVAL_LABEL_REMOVED`, `WORK_ITEM_CLOSED` or `APPROVAL_NOT_LIVE`.
-- `needs_attention`: the problem that requires intervention. For example, if
-  the worker cannot confirm runner shutdown after a manual cancellation,
-  `RUNNER_STOP_UNCONFIRMED` replaces `MANUAL_CANCEL`. The timestamp remains,
-  but `jobs get` cannot recover the original cause from the job record.
+Use `cancelRequestedAt` and `cancelReasonCode` to see when and why cancellation
+was first requested. Later requests do not change either field. `reasonCode`
+reports the cancellation reason while the job is `cancel_requested` or settles
+as `cancelled`. For `needs_attention`, it identifies the problem to investigate.
+For example, if the worker cannot confirm shutdown after a manual cancellation,
+`jobs get` shows `cancelReasonCode: MANUAL_CANCEL` alongside
+`reasonCode: RUNNER_STOP_UNCONFIRMED`.
 
 If a job settles as `cancelled` after a confirmed push but before draft
 submission, `jobs get` shows the confirmed `publication.pushedSha`,

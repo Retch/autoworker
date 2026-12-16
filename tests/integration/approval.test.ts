@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { PgBoss } from "pg-boss";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
 import { approvedIssue, issue, normalizedEvent, revision, source } from "../support/fixtures.js";
-import { cancelJob } from "../../src/cli/jobs.js";
+import { cancelJob, getJob } from "../../src/cli/jobs.js";
 import { createEventHandler } from "../../src/workflows/events.js";
 import { commentDigest } from "../../src/workflows/review.js";
 import { repositoryKey, resolveConfig } from "../../src/config/resolve.js";
@@ -313,6 +314,30 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     return sibling;
   }
 
+  it("backfills only cancellation reasons still present before migration 008", async () => {
+    const sql = await readFile(new URL("../../db/migrations/008_cancel_reason.sql", import.meta.url), "utf8");
+    await database.transaction(async tx => {
+      await tx.executeSql(`
+        CREATE TEMP TABLE legacy_jobs (state text, reason_code text, cancel_requested_at timestamptz) ON COMMIT DROP;
+        INSERT INTO legacy_jobs VALUES
+          ('cancel_requested', 'MANUAL_CANCEL', now()),
+          ('cancelled', 'APPROVAL_LABEL_REMOVED', now()),
+          ('cancelled', 'RUN_CANCELLED', now()),
+          ('needs_attention', 'RUNNER_STOP_UNCONFIRMED', now()),
+          ('cancelled', 'BINDING_CHANGED', NULL)
+      `);
+      await tx.executeSql(sql.replaceAll("autoworker.jobs", "legacy_jobs"));
+      const { rows } = await tx.executeSql('SELECT reason_code, cancel_reason_code FROM legacy_jobs ORDER BY reason_code COLLATE "C"');
+      expect(rows).toEqual([
+        { reason_code: "APPROVAL_LABEL_REMOVED", cancel_reason_code: "APPROVAL_LABEL_REMOVED" },
+        { reason_code: "BINDING_CHANGED", cancel_reason_code: null },
+        { reason_code: "MANUAL_CANCEL", cancel_reason_code: "MANUAL_CANCEL" },
+        { reason_code: "RUNNER_STOP_UNCONFIRMED", cancel_reason_code: null },
+        { reason_code: "RUN_CANCELLED", cancel_reason_code: null },
+      ]);
+    });
+  });
+
   it("keeps manual cancellation local while a sibling waits for approval withdrawal", async () => {
     const result = await schedule({});
     const first = result.persisted[0];
@@ -321,7 +346,8 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
 
     const cancelled = await cancelJob(database.store, first.id);
     expect(cancelled).toMatchObject({
-      cancellationChanged: true, job: { state: "cancelled", reasonCode: "MANUAL_CANCEL", terminalAt: expect.any(Date) },
+      cancellationChanged: true,
+      job: { state: "cancelled", reasonCode: "MANUAL_CANCEL", cancelReasonCode: "MANUAL_CANCEL", terminalAt: expect.any(Date) },
     });
     await expect(cancelJob(database.store, first.id)).resolves.toMatchObject({
       cancellationChanged: false, job: { terminalAt: cancelled.job.terminalAt },
@@ -369,6 +395,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     );
     const first = await cancelJob(database.store, run.id);
     expect(first.cancellationChanged).toBe(true);
+    expect(first.job.cancelReasonCode).toBe("MANUAL_CANCEL");
     expect(first.job.cancelRequestedAt).toBeInstanceOf(Date);
     await expect(cancelJob(database.store, run.id)).resolves.toMatchObject({ cancellationChanged: false });
     await database.transaction(tx => revokeFromAuthenticatedEvent(tx, {
@@ -382,6 +409,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     await expect(database.transaction(tx => database.store.getApproval(run.approvalId, tx))).resolves.toBeNull();
     expect(await database.store.getJob(run.id)).toMatchObject({
       cancelRequestedAt: first.job.cancelRequestedAt,
+      cancelReasonCode: "MANUAL_CANCEL",
       reasonCode: "MANUAL_CANCEL",
       state: "cancel_requested",
       terminalAt: null,
@@ -610,6 +638,20 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     return { control, attempt, run, nextRevision, provider: result.provider, ref: result.event.workItem.ref };
   }
 
+  it("reports the original cancellation alongside an unconfirmed runner stop after recovery", async () => {
+    const { run } = await prepareGuardedRun();
+    await database.pool.query("UPDATE autoworker.jobs SET runner_started_at = clock_timestamp() WHERE id = $1", [run.id]);
+    const { job } = await cancelJob(database.store, run.id);
+    await database.store.reconcileRun(run.id, async () => "failed");
+
+    expect((await getJob(database.store, run.id)).job).toMatchObject({
+      state: "needs_attention",
+      reasonCode: "RUNNER_STOP_UNCONFIRMED",
+      cancelReasonCode: "MANUAL_CANCEL",
+      cancelRequestedAt: job.cancelRequestedAt,
+    });
+  });
+
   it("revokes the generation when manual cancellation wins during a negative live read", async () => {
     const { control, attempt, run, provider, ref } = await prepareGuardedRun();
     const sibling = await addWaitingSibling(run.id);
@@ -629,7 +671,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       state: "cancel_requested", reasonCode: "MANUAL_CANCEL", cancelRequestedAt: cancelledAt,
     });
     expect(await database.store.getJob(sibling.id)).toMatchObject({
-      state: "cancelled", reasonCode: "APPROVAL_NOT_LIVE",
+      state: "cancelled", reasonCode: "APPROVAL_NOT_LIVE", cancelReasonCode: "APPROVAL_NOT_LIVE",
     });
     await expect(database.transaction(tx => database.store.getApproval(run.approvalId, tx))).resolves.toBeNull();
   });

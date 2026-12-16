@@ -5,6 +5,7 @@ export const CANCELLATION_ASSIGNMENTS = `
   state = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN 'cancelled' ELSE 'cancel_requested' END,
   terminal_at = CASE WHEN state = 'waiting' AND attempt_id IS NULL THEN clock_timestamp() ELSE terminal_at END,
   cancel_requested_at = COALESCE(cancel_requested_at, clock_timestamp()),
+  cancel_reason_code = COALESCE(cancel_reason_code, $2),
   reason_code = COALESCE(reason_code, $2)
 `;
 

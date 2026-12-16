@@ -10,6 +10,7 @@ const migrations = [
   { version: 5, file: new URL("../../db/migrations/005_pending_bot_branches.sql", import.meta.url) },
   { version: 6, file: new URL("../../db/migrations/006_linked_branch_heads.sql", import.meta.url) },
   { version: 7, file: new URL("../../db/migrations/007_retire_reply_template.sql", import.meta.url) },
+  { version: 8, file: new URL("../../db/migrations/008_cancel_reason.sql", import.meta.url) },
 ];
 
 export async function assertRuntimeMigrations(pool: Pool): Promise<void> {

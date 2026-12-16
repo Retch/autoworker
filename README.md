@@ -70,7 +70,8 @@ check, pushes to the same MR branch and confirms the push before posting the
 summary and commit SHA in the original discussion.
 
 Migration 007 removes the old reply template column and its constraint.
-Use the [coordinated upgrade procedure](docs/operations/pilot.md#upgrade-to-linked-branch-evidence-and-single-session-feedback)
+Migration 008 adds `jobs.cancel_reason_code` and backfills known cancellation reasons.
+Use the [coordinated upgrade procedure](docs/operations/pilot.md#coordinated-runtime-upgrade)
 when updating an existing deployment.
 
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
@@ -84,10 +85,10 @@ human review.
 `jobs cancel` requests cancellation for only the named job. An unclaimed waiting
 job becomes terminal immediately; a claimed or running job enters
 `cancel_requested` while the worker checks runner shutdown and any submitted
-publication. `cancelRequestedAt` records the first request time. For
-`cancel_requested` and `cancelled`, `reasonCode` retains the first cancellation
-reason. If the job ends in `needs_attention`, `reasonCode` instead reports the
-problem requiring intervention. V1 does not store the original reason separately.
+publication. `cancelRequestedAt` and `cancelReasonCode` retain the time and
+reason of the first cancellation request. `reasonCode` describes the current
+state. If the job ends in `needs_attention`, `jobs get` shows both the
+original cancellation reason and the problem requiring intervention.
 
 A live check that finds approval withdrawn revokes that generation
 even if a compatible configuration activates or the job is manually cancelled

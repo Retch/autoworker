@@ -167,8 +167,8 @@ pinned package are pending runtime verification.
   back the whole settlement. Without a confirmed push, the rejection marks
   the job `failed` unless cancellation takes precedence. After a confirmed
   push, the job ends as `needs_attention` even if cancellation was requested.
-  Keep confirmed SHAs,
-  review/reply IDs, completed steps, and `cancelRequestedAt`. An ambiguous
+  Keep confirmed SHAs, review/reply IDs, completed steps, `cancelRequestedAt`
+  and `cancelReasonCode`. An ambiguous
   result keeps its marker and `ambiguous` outcome, so unrelated jobs remain
   fenced until reconciliation or authorized repair.
 - Pin a checked candidate under a private per-job Git ref and store reply
@@ -430,11 +430,11 @@ cancelled job.
   job, then reads the job and publication as one snapshot. An unclaimed
   waiting job becomes terminal immediately; a claimed or running job enters
   `cancel_requested` while the worker checks shutdown and publication.
-  `cancelRequestedAt` retains the first request time. `reasonCode` holds the
-  first cancellation reason while cancellation is pending and if the job ends
-  as `cancelled`. When the job ends as `needs_attention`, the terminal
-  diagnostic replaces that reason. There is no separate cancellation reason
-  field. Approval withdrawal instead revokes its generation, and an
+  The shared transition records `cancelRequestedAt` and `cancelReasonCode`
+  together on the first request. Settlement and queue recovery preserve both.
+  `reasonCode` reports the cancellation reason for `cancel_requested` and
+  `cancelled`, or the terminal diagnostic for `needs_attention`.
+  Approval withdrawal instead revokes its generation, and an
   incompatible binding change affects jobs under that binding; neither scope
   is merged with manual cancellation. Show cancellation and runner start/stop
   timestamps, check result, completed steps, recorded push and observed MR

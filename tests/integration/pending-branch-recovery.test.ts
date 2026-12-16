@@ -288,7 +288,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
 
   it("registers all runtime migrations and retains branch ownership independently of jobs", async () => {
     const { rows } = await pool.query("SELECT version FROM autoworker.schema_migrations ORDER BY version");
-    expect(rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     const { rows: table } = await pool.query(`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'autoworker' AND table_name = 'pending_bot_branches'

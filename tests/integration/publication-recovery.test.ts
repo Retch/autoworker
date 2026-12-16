@@ -4,6 +4,7 @@ import type { IsolatedTestDatabase } from "../support/database.js";
 import { describeDatabase, openIsolatedTestDatabase } from "../support/database.js";
 import type { RuntimeTransaction } from "../../src/db/store.js";
 import { finishRejectedEffect } from "../../src/db/publication.js";
+import { cancelJob, getJob } from "../../src/cli/jobs.js";
 
 describeDatabase("PostgreSQL publication rejection recovery", () => {
   let database: IsolatedTestDatabase;
@@ -77,6 +78,21 @@ describeDatabase("PostgreSQL publication rejection recovery", () => {
       assertQueueClaim: async () => undefined,
     };
   }
+
+  it("retains the cancellation reason when a rejected draft needs attention after a push", async () => {
+    const { id, attemptId } = await insertJob(`cancel-${randomUUID()}`, {
+      dispatching: "draft", pushedSha: "c".repeat(40),
+    });
+    const { job } = await cancelJob(database.store, id);
+    await finishRejectedEffect(database.store, attemptFor(id, attemptId), "draft", "PROVIDER_VALIDATION_REJECTED");
+
+    expect((await getJob(database.store, id)).job).toMatchObject({
+      state: "needs_attention",
+      reasonCode: "PROVIDER_VALIDATION_REJECTED",
+      cancelReasonCode: "MANUAL_CANCEL",
+      cancelRequestedAt: job.cancelRequestedAt,
+    });
+  });
 
   it("releases the repository claim after rejection but retains the fence for ambiguity", async () => {
     const rejectedRepository = `rejected-${randomUUID()}`;

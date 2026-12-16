@@ -87,6 +87,7 @@ function job(): JobRecord {
     startedAt: null,
     runnerStartedAt: null,
     cancelRequestedAt: null,
+    cancelReasonCode: null,
     runnerStoppedAt: null,
     completedSteps: [],
     checkResult: null,

@@ -147,6 +147,7 @@ export interface JobRecord extends Omit<NewJob, "approvalId" | "reviewIid" | "co
   startedAt: Date | null;
   runnerStartedAt: Date | null;
   cancelRequestedAt: Date | null;
+  cancelReasonCode: string | null;
   runnerStoppedAt: Date | null;
   completedSteps: string[];
   checkResult: "passed" | "failed" | "not_run" | null;
@@ -170,7 +171,8 @@ const jobColumns = `
   comment_subject AS "commentSubject", note_id::text AS "noteId", action,
   comment_actor_id::text AS "commentActorId", comment_body_sha AS "commentBodySha",
   not_before AS "notBefore", state, reason_code AS "reasonCode", attempt_id AS "attemptId",
-  started_at AS "startedAt", runner_started_at AS "runnerStartedAt", cancel_requested_at AS "cancelRequestedAt",
+  started_at AS "startedAt", runner_started_at AS "runnerStartedAt",
+  cancel_requested_at AS "cancelRequestedAt", cancel_reason_code AS "cancelReasonCode",
   runner_stopped_at AS "runnerStoppedAt", completed_steps AS "completedSteps",
   check_result AS "checkResult", created_at AS "createdAt", terminal_at AS "terminalAt"
 `;
