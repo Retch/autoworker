@@ -24,6 +24,16 @@ debug and safely modify the solution without knowing the entire system.
 
 Apply these principles to implementation, planning and code reviews.
 
+## Test execution
+
+- If the required Node.js version is already available, agents may
+  run type checks, builds and database-independent tests without
+  asking. Always run database-independent tests with:
+  `env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test`
+- Never run database-backed tests without explicit user approval,
+  even if a test database is already configured. Ask first.
+- Respect explicit user instructions to skip tests.
+
 ## Keep reviews pragmatic
 
 Code reviews must actively prevent overengineering.
