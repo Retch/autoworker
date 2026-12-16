@@ -376,9 +376,7 @@ export class Publisher {
           return this.finish(attempt, "needs_attention", error.code, "conflict");
         }
         if (error instanceof PendingBotBranchConflict) {
-          // Keep the armed marker: the provider effect is confirmed, but its
-          // durable branch ownership could not be advanced without overwriting
-          // conflicting history. Operator reconciliation must resolve the fence.
+          // A pre-dispatch conflict has no marker. Preserve any already submitted effect.
           return this.finish(attempt, "needs_attention", error.code, "conflict");
         }
         if (error instanceof ProviderWriteRejected) {

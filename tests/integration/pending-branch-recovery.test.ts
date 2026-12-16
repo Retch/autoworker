@@ -251,9 +251,12 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     ["settled", 127, "changed head"],
     ["active", 128, "different binding"],
     ["settled", 129, "different target"],
-  ] as const)("keeps %s draft recovery fenced for %i with %s ownership", async (mode, iid, conflict) => {
-    const { job, branch, publisher, provider } = await interruptedDraft(iid);
-    if (conflict !== "missing") {
+    ["settled", 130, "missing owner and changed MR head"],
+  ] as const)("keeps %s draft recovery fenced for %i on ownership conflict: %s", async (mode, iid, conflict) => {
+    const { job, branch, review, publisher, provider } = await interruptedDraft(iid);
+    if (conflict === "missing owner and changed MR head") {
+      review.headSha = shaB;
+    } else if (conflict !== "missing") {
       const owner = conflict === "different binding" ? { ...job, bindingId: "other" } : job;
       await store.transaction(tx => recordPendingBotBranch(tx, owner, branch,
         conflict === "different target" ? "release" : "main", conflict === "changed head" ? shaB : shaA, null));

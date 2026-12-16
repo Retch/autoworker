@@ -206,7 +206,7 @@ export class RunControl {
     // negative live approval observation; the final local fence still runs.
     if (permitted) await remotePreflight?.();
     const checked = await input.transaction(async tx => {
-      const local = await checkLocal(tx, remotePreflight ? initial.revision : undefined);
+      const local = await checkLocal(tx, permitted && remotePreflight ? initial.revision : undefined);
       if (!permitted && initial.approval) {
         await applyRevocation(tx, {
           scope: initial.approval.scope, approvalId: initial.approval.id,

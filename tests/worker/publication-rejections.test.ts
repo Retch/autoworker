@@ -7,7 +7,7 @@ import {
 } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import { ProviderWriteRejected, ReviewBranchConflict } from "../../src/providers/contracts.js";
-import type { Review, ThreadNote } from "../../src/providers/contracts.js";
+import type { DispatchWrite, Review, ThreadNote } from "../../src/providers/contracts.js";
 import { GitLabHttpError } from "../../src/providers/gitlab/client.js";
 import { Publisher } from "../../src/worker/publish.js";
 import { pushCandidate, remoteHead } from "../../src/worker/git.js";
@@ -943,6 +943,26 @@ describe("publication rejection settlement", () => {
       replyNoteId: 88,
       outcome: "confirmed",
     });
+  });
+
+  it.each([null, candidateSha])("blocks draft submission for an unverified pending SHA (%s)", async pendingSha => {
+    const fixture = makePublisher({
+      initialJob: implementationJob(),
+      initialPublication: publication({ reviewIid: null, reviewUrl: null, reviewHeadSha: null, replyMarker: null }),
+      providerOptions: { writeEffect: "draft" },
+    });
+    fixture.state.pendingSha = pendingSha;
+    const submitDraft = vi.fn(async () => review);
+    fixture.provider.createDraftReview.mockImplementationOnce(
+      (_source: SourceConfig, _draft: unknown, dispatch: DispatchWrite) => dispatch(submitDraft),
+    );
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt))
+      .resolves.toBe("needs_attention");
+    expect(submitDraft).not.toHaveBeenCalled();
+    expect(fixture.state.job.reasonCode).toBe("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+    expect(fixture.state.publication).toMatchObject({ dispatching: null, outcome: "conflict", pushedSha: sha });
+    expect(fixture.state.pendingSha).toBe(pendingSha);
   });
 
   it.each(["draft", "reply"] as const)("marks rejected %s for a pushed change as needs_attention", async effect => {

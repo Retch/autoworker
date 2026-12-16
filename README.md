@@ -18,7 +18,7 @@ flowchart LR
     W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
     CHECK -->|"candidate and passed / failed / not_run"| W
     W -->|"save one publication intent before writes"| DB
-    DB -->|"intent and cancellation state"| W
+    DB -->|"intent, cancellation state and verified branch owner before draft submission"| W
     W -->|"final guard; non-forced push, draft MR, or thread reply"| API
     CANCEL["jobs cancel"] --> DB
     DB -->|"poll cancellation; deny new writes after withdrawal"| W
@@ -56,8 +56,9 @@ human review.
 `jobs cancel` requests cancellation for only the named job. An unclaimed waiting
 job becomes terminal immediately; a claimed or running job becomes
 `cancel_requested` until its runner stops and any submitted publication is
-reconciled. Approval withdrawal revokes that approval generation, while an
-incompatible binding change cancels jobs affected by that binding. Re-approval
+reconciled. A live check that finds approval withdrawn revokes that generation
+even if a compatible configuration activates during the read. An incompatible
+binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.
 Every write checks local authorization. Approval-dependent writes also require
@@ -68,7 +69,9 @@ recorded and uncertain responses remain fenced for reconciliation.
 If a bot push is confirmed but draft merge request creation has not completed,
 Autoworker retains the confirmed branch identity. A newly approved implementation
 may continue from that branch after verifying its ownership and exact remote
-head. Autoworker never automatically overwrites an unexpected branch state.
+head. Before submitting a draft, the worker verifies the stored branch owner,
+target and confirmed push SHA, including after a restart. Autoworker never
+automatically overwrites an unexpected branch state.
 Before a new push or draft, the worker checks every open review on the exact bot
 source branch in the configured project, regardless of target branch or author.
 Any match blocks a push that expects an unused branch or the creation of a new
@@ -383,7 +386,8 @@ settled recovery never writes. A non-cancelled settled job reports
 reports `PUBLICATION_NOT_DISPATCHED`. If cancellation already won, the job
 remains cancelled with its first cancellation reason and the publication record
 shows the confirmed push without a review.
-`PUBLICATION_READ_UNAVAILABLE` means the provider could not be read;
+`PUBLICATION_READ_UNAVAILABLE` means the provider could not be read. A terminal
+job requires manual verification; periodic reconciliation skips it.
 `PUSH_NOT_CONFIRMED` and `PUBLICATION_RESULT_UNKNOWN` mean a successful
 observation did not prove the armed effect. These distinct outcomes retain
 their evidence and are never replayed automatically.

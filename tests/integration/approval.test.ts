@@ -552,7 +552,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(state.rows[0]).toMatchObject({ state: "cancel_requested", terminalAt: null });
   });
 
-  it("rejects a compatible active-revision move made during preflight", async () => {
+  async function prepareRevisionChange() {
     const result = await schedule({});
     const run = result.persisted[0];
     if (!run) throw new Error("The approved run was not persisted.");
@@ -577,9 +577,33 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       if (!snapshot) throw new Error(`Missing test revision ${requestedRevision}.`);
       return snapshot;
     };
+    const control = new RunControl(database.store, result.config, { get: () => result.provider });
+    return { control, attempt, run, nextRevision, provider: result.provider, ref: result.event.workItem.ref };
+  }
+
+  it("revokes the observed approval even if a compatible revision activates during the live read", async () => {
+    const { control, attempt, run, nextRevision, provider, ref } = await prepareRevisionChange();
+    provider.loadWorkItem = async () => {
+      await setActiveRevision(nextRevision);
+      return issue({ ref, labels: [] });
+    };
+    const preflight = vi.fn(async () => {});
+    const begin = vi.fn(async () => "submitted");
+    const dispatch = control.guardedDispatch({ ...attempt, effect: "repository" }, preflight);
+
+    await expect(dispatch(begin)).rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
+    expect(preflight).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(await database.store.getJob(run.id)).toMatchObject({
+      state: "cancel_requested", reasonCode: "APPROVAL_NOT_LIVE",
+    });
+    await expect(database.transaction(tx => database.store.getApproval(run.approvalId, tx))).resolves.toBeNull();
+  });
+
+  it("rejects a compatible active-revision move made during preflight", async () => {
+    const { control, attempt, nextRevision } = await prepareRevisionChange();
     const preflightStarted = Promise.withResolvers<void>();
     const releasePreflight = Promise.withResolvers<void>();
-    const control = new RunControl(database.store, result.config, { get: () => result.provider });
     const begin = vi.fn(async () => "submitted");
     const pending = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
       preflightStarted.resolve();

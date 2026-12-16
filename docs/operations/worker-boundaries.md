@@ -61,8 +61,9 @@ pinned package are pending runtime verification.
   preflight.
 - Independent admission without preflight uses the initial locked local check.
   After a live read or preflight, rerun `checkLocal` in a final transaction,
-  including the expected revision for preflight. Apply a negative observation
-  only to its original generation and commit before raising `APPROVAL_REVOKED`.
+  requiring the exact initial revision only if preflight ran. A negative live
+  observation skips preflight and survives a compatible revision change. Apply
+  it only to its original generation and commit before raising `APPROVAL_REVOKED`.
   For an allowed write, reassert the pg-boss claim and abort signal and invoke the prepared callback
   immediately. The callback starts `fetch` or spawns Git synchronously. Do not
   await its response promise inside the final transaction: the queue and
@@ -103,8 +104,8 @@ pinned package are pending runtime verification.
 - An armed write whose response was lost is never replayed just because a read
   finds no effect. Check the authoritative branch, matching bot MR, or
   bot-authored reply marker. Persist anything observed even if cancellation
-  is pending. When either draft creation or recovery finds a matching MR at
-  a different head than the confirmed push, record its IID and observed head,
+  is pending. If ownership is verified but the matching MR has a different
+  head than the confirmed push, record its IID and observed head,
   report `DRAFT_HEAD_CHANGED`, and leave the MR unlinked. GitLab has no atomic
   operation spanning approval, MR state, note state, and Git ref state.
   State can change between the late preflight and request handling; only the
@@ -289,10 +290,11 @@ never interpreted as an empty result.
   old-OID hook. A no-change adoption still runs the current configured check
   against the confirmed commit; a failed check prevents draft creation. A
   successful draft is linked only when its head equals the recorded push.
-  Direct confirmation and recovery both lock and verify the pending owner
-  before creating a link or clearing `dispatching`. If that owner is missing
-  or differs in identity, target or SHA, the job needs attention and the
-  `draft` marker continues to block the repository. On success the work link,
+  Before arming a draft, lock and verify the pending owner against the stored
+  branch, target and pushed SHA. A mismatch stops submission without setting
+  a marker. Repeat the check on confirmation or recovery before comparing the
+  MR head. An ownership conflict then keeps the `draft` marker and blocks the
+  repository even if the MR head also changed. On success the work link,
   ownership retirement and publication evidence commit together.
 - An unsettled publication intent blocks adoption even if its dispatch marker
   is clear: the original attempt may still need reconciliation. Ambiguous

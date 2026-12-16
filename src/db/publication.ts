@@ -281,8 +281,25 @@ export async function insertPublication(
   return true;
 }
 
+/** Verify ownership against the recorded push, not the possibly changed MR head. */
+async function lockDraftOwner(tx: RuntimeTransaction, job: JobRecord, publication: PublicationRecord) {
+  if (job.action !== "implement" || job.reviewIid !== null || publication.reviewIid !== null) return null;
+  const { branch, target, pushedSha } = publication;
+  if (!branch || !target || !pushedSha) throw new PendingBotBranchConflict();
+  const owner = await findPendingBotBranch(tx, job.repositoryKey, branch, true);
+  if (!owner || !samePendingOwner(owner, job, target) || owner.confirmedSha !== pushedSha) {
+    throw new PendingBotBranchConflict();
+  }
+  return owner;
+}
+
 export async function armEffect(tx: RuntimeTransaction, job: JobRecord, effect: Effect): Promise<boolean> {
   if (job.state !== "publishing") return false;
+  if (effect === "draft") {
+    const publication = await readPublication(tx, job.id, true);
+    if (!publication) return false;
+    await lockDraftOwner(tx, job, publication);
+  }
   const { rows } = await tx.executeSql(`
     UPDATE autoworker.publications SET dispatching = $2, updated_at = clock_timestamp()
     WHERE job_id = $1 AND dispatching IS NULL AND outcome = 'intent'
@@ -390,22 +407,15 @@ async function confirmDraft(
   tx: RuntimeTransaction, job: JobRecord, before: PublicationRecord,
   effect: Extract<ObservedEffect, { kind: "draft" }>,
 ): Promise<string> {
+  const owner = await lockDraftOwner(tx, job, before);
   if (effect.headSha !== effect.expectedSha || effect.expectedSha !== before.pushedSha ||
       effect.branch !== before.branch) return "draft_head_conflict";
 
-  // Recovery catches ownership conflicts inside this transaction. Lock and
-  // validate the owner before changing either the link or the dispatch marker.
-  const pending = job.action === "implement" && job.reviewIid === null && before.reviewIid === null;
-  if (pending) {
-    const owner = await findPendingBotBranch(tx, job.repositoryKey, effect.branch, true);
-    if (!owner || !before.target || !samePendingOwner(owner, job, before.target) ||
-        owner.confirmedSha !== effect.headSha) throw new PendingBotBranchConflict();
-  }
   const linked = await linkDraftReview(
     tx, job, effect.branch, effect.iid, before.target ?? "", effect.headSha, effect.url,
   );
   if (!linked) return "work_link_conflict";
-  if (pending && !await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.headSha)) {
+  if (owner && !await retirePendingBotBranch(tx, owner.repositoryKey, owner.branch, owner.confirmedSha)) {
     // A locked row disappearing is a storage failure: roll back the entire transaction.
     throw new Error("The locked pending branch could not be retired.");
   }

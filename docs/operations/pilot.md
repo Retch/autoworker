@@ -355,7 +355,7 @@ administrative repair.
 | `PUBLICATION_INCOMPLETE`; a push, draft, or reply is confirmed but a required later effect is absent | Inspect the recorded SHA, MR IID/head, and reply marker. Continue only through a newly authorized active attempt or an approved repair. | Settled reconciliation records evidence but never performs the missing write; a confirmed push without its draft is not complete. |
 | `PUSH_NOT_CONFIRMED`; the armed push has no provable candidate at the remote | Inspect the exact bot branch and expected/candidate SHAs. Keep the repository fenced until the submitted request is reconciled. | A successful read did not prove whether the push took effect. |
 | `PUBLICATION_RESULT_UNKNOWN`; an armed draft or reply was not found | Search the authoritative MR or discussion, including the deterministic reply marker, then use an authorized repair if unresolved. | A missing result is not proof that the submitted request was rejected. |
-| `PUBLICATION_READ_UNAVAILABLE`; provider observation failed | Restore read access and retry reconciliation without clearing the marker or issuing a write. | GitLab state could not be observed, which differs from a successful read showing no matching effect. |
+| `PUBLICATION_READ_UNAVAILABLE`; provider observation failed | Restore read access. Compare `jobs get <id>` with the GitLab branch, MR or reply. Keep the marker and use an authorized administrative repair; do not repeat the write. | The job is terminal (`needs_attention`). Periodic reconciliation skips it, and the failed read does not establish whether the write took effect. |
 | `REMOTE_BRANCH_CHANGED`; the observed branch/review head differs from its confirmed SHA, or worker-owned pre-push evidence proves the expected ref was rejected | Preserve the remote commit and inspect who changed the branch; do not reset or force-push. | The exact expected head is no longer current, or the Git hook proved the push did not update the remote. |
 | `DRAFT_HEAD_CHANGED`; a draft MR was observed at a head other than the confirmed push | Inspect `reviewIid` and `reviewHeadSha`; leave the review unlinked and do not repeat draft creation. | The MR exists, but its head did not match the confirmed push SHA. |
 | Matching MR or reply marker found after a lost response | Confirm the observed IID/head or note ID in `jobs get`; do not repeat the write. | Read-only observation is durable confirmation of the already submitted effect. |
@@ -393,7 +393,8 @@ object preserves the confirmed push and missing review evidence.
   explicitly before any continuation.
 - `PENDING_BRANCH_OWNERSHIP_CONFLICT` means stored ownership or an existing
   merge request does not match the repository, work item, implementation
-  binding, author, source branch, target, or exact head. If draft recovery
+  binding, author, source branch, target, or exact head. Before draft submission,
+  an ownership conflict stops the write without setting a marker. If draft recovery
   cannot verify the pending owner, `dispatching: draft` stays set even with
   `outcome: conflict`. Inspect the existing MR and the original push evidence
   before resolving the repository fence; do not submit another draft.
