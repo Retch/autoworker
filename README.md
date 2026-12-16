@@ -68,6 +68,10 @@ the worker posts the answer directly. With a diff, it runs any configured
 check, pushes to the same MR branch and confirms the push before posting the
 summary and commit SHA in the original discussion.
 
+Migration 007 removes the old reply template column and its constraint.
+Use the [coordinated upgrade procedure](docs/operations/pilot.md#upgrade-to-linked-branch-evidence-and-single-session-feedback)
+when updating an existing deployment.
+
 See the [V1 implementation plan](docs/plans/2026-12-10-autoworker-v1.md) for configuration, cancellation, and review feedback.
 
 ### Execution and cancellation

@@ -7,6 +7,7 @@ import { FakeProvider } from "../support/fake-provider.js";
 import { approvedIssue, issue, normalizedEvent, revision, source } from "../support/fixtures.js";
 import { cancelJob } from "../../src/cli/jobs.js";
 import { createEventHandler } from "../../src/workflows/events.js";
+import { commentDigest } from "../../src/workflows/review.js";
 import { repositoryKey, resolveConfig } from "../../src/config/resolve.js";
 import { RunControl } from "../../src/worker/control.js";
 import type { AttemptRef } from "../../src/db/store.js";
@@ -223,6 +224,29 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(result.persisted).toHaveLength(1);
     expect(result.persisted[0].notBefore.getTime() - start.getTime()).toBe(delta);
     expect(result.queueCalls[0].notBefore.getTime() - start.getTime()).toBe(delta);
+  });
+
+  it("persists an approved review question as a follow-up without a reply template", async () => {
+    const { persisted: [implementation], event } = await schedule({});
+    const bindingId = `feedback-${randomUUID()}`;
+    ownedBindingIds.add(bindingId);
+    const body = "Why do we use a loop here?";
+    const deliveryId = await database.transaction(tx => database.store.insertDelivery(tx, {
+      sourceId: source.id, providerDeliveryId: randomUUID(), configRevision: revision,
+      eventType: "review.comment.created", body: Buffer.from(JSON.stringify({ body })),
+    }));
+    if (!deliveryId) throw new Error("The review delivery was not inserted.");
+    deliveryIds.push(deliveryId);
+
+    const feedback = await database.transaction(tx => database.store.insertJob(tx, deliveryId, {
+      bindingId, approvalId: implementation.approvalId, action: "follow_up", notBefore: start,
+      workItemSourceId: source.id, workItemProjectKey: repositoryKey(source), workItemIid: event.workItem.ref.iid,
+      repositorySourceId: source.id, repositoryKey: repositoryKey(source), reviewIid: 13,
+      comment: { subject: "review", noteId: 81, actorId: 17, bodySha: commentDigest(body) },
+    }));
+    expect(feedback).toMatchObject({
+      action: "follow_up", approvalId: implementation.approvalId, noteId: 81, commentBodySha: commentDigest(body),
+    });
   });
 
   it("still requires a live approval label when the configured delay is zero", async () => {

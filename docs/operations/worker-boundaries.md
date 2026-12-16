@@ -180,7 +180,7 @@ pinned package are pending runtime verification.
 - One fresh ACP session uses the checkout, work item, comment position and
   public thread to answer, request clarification or make a clear requested
   change. Read-only sessions have no edit or shell tools. Previously queued
-  `clarify` jobs run read-only; the old `reply_template` field is ignored.
+  `clarify` jobs run read-only; migration 007 removes `reply_template` and its check.
   Recovery resumes a saved publication without starting another session.
 - The worker quotes the model reply, suppresses mentions and stages it for
   the original discussion. Without a diff, only the reply is published.

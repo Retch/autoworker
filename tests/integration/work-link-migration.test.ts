@@ -53,7 +53,7 @@ describeDatabase("PostgreSQL linked branch evidence migration", () => {
     const { rows: versions } = await database.pool.query<{ version: number }>(
       "SELECT version FROM autoworker.schema_migrations ORDER BY version",
     );
-    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(versions.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
 
     const { rows } = await database.pool.query<{ target_branch: string | null; confirmed_sha: string | null }>(`
       SELECT target_branch, confirmed_sha FROM "${schema}".work_links WHERE bot_branch = 'autoworker/legacy'

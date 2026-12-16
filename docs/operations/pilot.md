@@ -178,7 +178,7 @@ lingering if your host policy permits it. The shipped units start on demand.
 ### Readiness and startup ownership
 
 Dispatcher retries the database connection, applies runtime migrations
-001–006 under the runtime migration lock, starts pg-boss as its migration owner,
+001–007 under the runtime migration lock, starts pg-boss as its migration owner,
 configures the event/dead-letter/run queues, and grants worker access,
 including access to the pending bot-branch ownership table. These grants are
 established before the dispatcher starts event consumers or binds HTTP.
@@ -200,14 +200,19 @@ Migration 006 stores the verified target branch and confirmed head on each
 linked review. Existing links remain with both evidence fields null; migration
 does not infer their history from the current GitLab branch or job rows.
 
-### Upgrade to linked branch evidence
+Migration 007 drops `jobs.reply_template` and its check, which could reject
+implementation and follow-up jobs even when no template was set. Existing
+jobs keep their actions and approvals. Queued `reply` and `clarify` jobs
+without a prepared publication now use a read-only OpenCode session.
 
-For an upgrade that includes migration 006, pause webhook intake and stop the
+### Upgrade to linked branch evidence and single-session feedback
+
+For an upgrade that includes migration 006 or 007, pause webhook intake and stop the
 worker before changing versions. Resolve or record every armed publication,
 then back up PostgreSQL, the worker runtime volume, the config repository, and
 the skill store together. Deploy matching dispatcher and worker versions. The
 dispatcher is the sole runtime migration owner: start it to apply migrations
-001–006 and pg-boss changes, verify `/readyz`, then start the matching worker.
+001–007 and pg-boss changes, verify `/readyz`, then start the matching worker.
 Do not run a second migration owner or start an older worker against the new
 schema.
 
