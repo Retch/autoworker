@@ -318,21 +318,25 @@ occurred; a non-null value is a fence, not a cleanup instruction.
 86400, returns status 3 if unfinished at the deadline, and does not request
 cancellation. `jobs cancel <id>` records cancellation for that job only. An
 unclaimed waiting job becomes terminal immediately; a claimed or running job
-remains `cancel_requested` until runner shutdown and publication reconciliation
-are known. The first cancellation cause and request time are retained.
+remains `cancel_requested` while the worker checks runner shutdown and any
+submitted publication.
 Approval withdrawal revokes a generation; an incompatible binding change
 cancels jobs affected by that binding. Re-approval creates a distinct
 generation and does not resume a cancelled attempt.
 
-Before any write, a withdrawal is reported with the first applicable reason
-`APPROVAL_LABEL_REMOVED`, `WORK_ITEM_CLOSED`, or `APPROVAL_NOT_LIVE`; a manual
-CLI request records `MANUAL_CANCEL`. The job becomes `cancelled` after a
-confirmed runner stop (or can remain `cancel_requested` while stopping). A
-denied final guard starts no new write.
+Use `cancelRequestedAt` to see when cancellation was first requested. Interpret
+`reasonCode` according to the job state:
 
-If a push was confirmed before cancellation but draft creation was not, the old
-job remains cancelled with its original cancellation reason. `jobs get` shows
-the confirmed `publication.pushedSha`, no `publication.reviewIid`, and no
+- `cancel_requested` or `cancelled`: the first cancellation reason, such as
+  `MANUAL_CANCEL`, `APPROVAL_LABEL_REMOVED`, `WORK_ITEM_CLOSED` or `APPROVAL_NOT_LIVE`.
+- `needs_attention`: the problem that requires intervention. For example, if
+  the worker cannot confirm runner shutdown after a manual cancellation,
+  `RUNNER_STOP_UNCONFIRMED` replaces `MANUAL_CANCEL`. The timestamp remains,
+  but `jobs get` cannot recover the original cause from the job record.
+
+If a job settles as `cancelled` after a confirmed push but before draft
+submission, `jobs get` shows the confirmed `publication.pushedSha`,
+no `publication.reviewIid`, and no
 armed `publication.dispatching`, with `publication.outcome` set to
 `confirmed`; do not infer that the push failed or resume that cancelled job.
 A newly authorized implementation may adopt the retained branch only through
@@ -386,9 +390,8 @@ The original publication is incomplete until its required draft is confirmed.
 Settled reconciliation may observe and persist the push, but never creates the
 draft or any other missing effect. A non-cancelled settled job reports
 `PUBLICATION_INCOMPLETE`; a candidate with no confirmed push reports
-`PUBLICATION_NOT_DISPATCHED`. If cancellation already won, the job instead
-remains `cancelled` with its first cancellation reason while the publication
-object preserves the confirmed push and missing review evidence.
+`PUBLICATION_NOT_DISPATCHED`. For a `cancelled` job, inspect the publication
+object for evidence of a confirmed push and a missing review.
 
 - `PENDING_BRANCH_MISSING` means the recorded bot branch is absent. Do not
   recreate it from a name or old checkout.

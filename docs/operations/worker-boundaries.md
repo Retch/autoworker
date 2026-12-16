@@ -71,8 +71,8 @@ pinned package are pending runtime verification.
   locks, verify the attempt and revoke only the original, still-active generation.
   A compatible revision change or manual cancellation during the read does not
   discard the observation. Commit before raising `APPROVAL_REVOKED` or, if
-  cancellation won, `RUN_CANCELLED`. Preserve the first cancellation reason
-  and timestamp while cancelling other jobs that share the approval.
+  cancellation won, `RUN_CANCELLED`. Cancel other jobs sharing the approval
+  without overwriting an earlier cancellation request's time or reason.
   For an allowed write, reassert the pg-boss claim and abort signal and invoke the prepared callback
   immediately. The callback starts `fetch` or spawns Git synchronously. Do not
   await its response promise inside the final transaction: the queue and
@@ -164,9 +164,11 @@ pinned package are pending runtime verification.
   the job and publication, require the active `intent` and exact matching
   `dispatching` effect, then clear that marker and set the publication to
   `abandoned` while finishing the job. A mismatch or any failed update rolls
-  back the whole settlement. Without a confirmed push, the job is `failed`;
-  after a confirmed push, it is `needs_attention`. Keep confirmed SHAs,
-  review/reply IDs, completed steps, and cancellation metadata. An ambiguous
+  back the whole settlement. Without a confirmed push, the rejection marks
+  the job `failed` unless cancellation takes precedence. After a confirmed
+  push, the job ends as `needs_attention` even if cancellation was requested.
+  Keep confirmed SHAs,
+  review/reply IDs, completed steps, and `cancelRequestedAt`. An ambiguous
   result keeps its marker and `ambiguous` outcome, so unrelated jobs remain
   fenced until reconciliation or authorized repair.
 - Pin a checked candidate under a private per-job Git ref and store reply
@@ -427,9 +429,12 @@ cancelled job.
 - `jobs cancel` uses the shared cancellation transition for only the named
   job, then reads the job and publication as one snapshot. An unclaimed
   waiting job becomes terminal immediately; a claimed or running job enters
-  `cancel_requested` and remains nonterminal until the runner stops and any
-  submitted publication is reconciled. The first cause and request timestamp
-  are preserved. Approval withdrawal instead revokes its generation, and an
+  `cancel_requested` while the worker checks shutdown and publication.
+  `cancelRequestedAt` retains the first request time. `reasonCode` holds the
+  first cancellation reason while cancellation is pending and if the job ends
+  as `cancelled`. When the job ends as `needs_attention`, the terminal
+  diagnostic replaces that reason. There is no separate cancellation reason
+  field. Approval withdrawal instead revokes its generation, and an
   incompatible binding change affects jobs under that binding; neither scope
   is merged with manual cancellation. Show cancellation and runner start/stop
   timestamps, check result, completed steps, recorded push and observed MR

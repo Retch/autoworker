@@ -82,16 +82,20 @@ OpenCode ACP worker. Changes go to a bot branch and draft merge request for
 human review.
 
 `jobs cancel` requests cancellation for only the named job. An unclaimed waiting
-job becomes terminal immediately; a claimed or running job becomes
-`cancel_requested` until its runner stops and any submitted publication is
-reconciled. A live check that finds approval withdrawn revokes that generation
+job becomes terminal immediately; a claimed or running job enters
+`cancel_requested` while the worker checks runner shutdown and any submitted
+publication. `cancelRequestedAt` records the first request time. For
+`cancel_requested` and `cancelled`, `reasonCode` retains the first cancellation
+reason. If the job ends in `needs_attention`, `reasonCode` instead reports the
+problem requiring intervention. V1 does not store the original reason separately.
+
+A live check that finds approval withdrawn revokes that generation
 even if a compatible configuration activates or the job is manually cancelled
 during the read. For coding jobs, the worker checks the issue snapshot used
 for the agent prompt and finishes any in-flight approval poll before ending
 preparation. Other jobs sharing the approval are cancelled by the withdrawal.
 An incompatible binding change cancels jobs affected by that binding. Re-approval
-creates a new generation and never reactivates an earlier attempt. The first
-cancellation cause and request time are retained for operator reporting.
+creates a new generation and never reactivates an earlier attempt.
 Every write checks local authorization. For approval-dependent pushes, draft
 creation and replies, the worker reads the issue before and after checking
 remote state. A missing approval or failed read blocks submission even if the
@@ -419,9 +423,8 @@ A confirmed push without its required draft merge request is incomplete, not
 successful: active work may proceed to the draft only while still authorized;
 settled recovery never writes. A non-cancelled settled job reports
 `PUBLICATION_INCOMPLETE`, while a settled candidate with no confirmed push
-reports `PUBLICATION_NOT_DISPATCHED`. If cancellation already won, the job
-remains cancelled with its first cancellation reason and the publication record
-shows the confirmed push without a review.
+reports `PUBLICATION_NOT_DISPATCHED`. If the job settles as `cancelled`,
+the publication record still shows the confirmed push without a review.
 `PUBLICATION_READ_UNAVAILABLE` means the provider could not be read. A terminal
 job requires manual verification; periodic reconciliation skips it.
 `PUSH_NOT_CONFIRMED` and `PUBLICATION_RESULT_UNKNOWN` mean a successful
