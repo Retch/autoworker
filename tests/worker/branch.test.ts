@@ -4,7 +4,8 @@ import { botBranch, type PendingBotBranch, type WorkLink } from "../../src/db/pu
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import { ReviewBranchConflict, type Review } from "../../src/providers/contracts.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
-import { assertConfirmedReview, selectBranch } from "../../src/worker/branch.js";
+import { selectBranch } from "../../src/worker/branch.js";
+import { assertConfirmedReview } from "../../src/worker/context.js";
 import { remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
 import { binding, botReview, issue, job, source } from "../support/fixtures.js";

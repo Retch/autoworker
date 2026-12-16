@@ -12,10 +12,10 @@ import {
 import type { ProviderRegistry } from "../providers/registry.js";
 import { workerGit, type Worktrees } from "../runner/worktree.js";
 import { isBotReview } from "../workflows/review.js";
-import { commentTarget, JobBlocked, loadAuthorizedComment, reviewRef } from "./context.js";
+import { assertConfirmedReview, commentTarget, JobBlocked, loadAuthorizedComment, reviewRef } from "./context.js";
 import { RunControl, WriteDenied } from "./control.js";
 import { pushCandidate, remoteHead } from "./git.js";
-import { assertConfirmedReview, assertLinkedIdentity, findUniqueOpenBotReview } from "./branch.js";
+import { assertLinkedIdentity, findUniqueOpenBotReview } from "./branch.js";
 
 export type PublicationResult = JobOutcome;
 type FinalPublication = Exclude<PublicationRecord["outcome"], "intent">;

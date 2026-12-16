@@ -8,8 +8,6 @@ import type { Worktrees } from "../runner/worktree.js";
 import { assertConfirmedReview, JobBlocked, loadTaskContext, type TaskContext } from "./context.js";
 import { verifyPendingBotBranch, type VerifiedPendingBotBranch } from "./pending-branch.js";
 
-export { assertConfirmedReview };
-
 export type BranchSelection =
   | { branch: string; context: TaskContext; kind: "fresh" }
   | { branch: string; context: TaskContext; kind: "pending"; verified: VerifiedPendingBotBranch }
