@@ -27,8 +27,6 @@ const configSnapshot: ConfigSnapshot = {
       "action:", "  type: implement",
     ].join("\n")],
     ["bindings/implement.yaml", "id: implement\nworkflow: implement\nslots:\n  issues: gitlab\n  target: gitlab\n"],
-    ["skills/catalog.yaml", "skills: {}\n"],
-    ["skills.lock.yaml", "skills: {}\n"],
   ]),
 };
 

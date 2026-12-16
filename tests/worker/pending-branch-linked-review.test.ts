@@ -8,7 +8,6 @@ import { assertRunnerAvailable } from "../../src/runner/process.js";
 import { commitChanges, remoteHead } from "../../src/worker/git.js";
 import { loadTaskContext } from "../../src/worker/context.js";
 import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
-import { prepareProfileSkills } from "../../src/skills/lock.js";
 import { RunWorker } from "../../src/worker/run.js";
 
 vi.mock("../../src/runner/acp-stdio.js", () => ({ runAgent: vi.fn() }));
@@ -25,7 +24,6 @@ vi.mock("../../src/worker/context.js", async importOriginal => {
   return { ...actual, loadTaskContext: vi.fn() };
 });
 vi.mock("../../src/worker/pending-branch.js", () => ({ verifyPendingBotBranch: vi.fn() }));
-vi.mock("../../src/skills/lock.js", () => ({ prepareProfileSkills: vi.fn() }));
 vi.mock("../../src/worker/check.js", () => ({ runCheck: vi.fn() }));
 vi.mock("../../src/config/resolve.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/config/resolve.js")>();
@@ -124,7 +122,6 @@ describe("linked review precedence over pending bot-branch adoption", () => {
       main: { runner: { command: "opencode", args: [] } },
     } as never);
     vi.mocked(loadTaskContext).mockResolvedValue({ item: workItem, review, comment: null } as never);
-    vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
     vi.mocked(runAgent).mockResolvedValue({ stopReason: "end_turn", output: "" } as never);
     vi.mocked(commitChanges).mockResolvedValue(null);
     vi.mocked(remoteHead).mockResolvedValue(sha);

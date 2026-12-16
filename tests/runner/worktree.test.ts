@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, mkdir, readdir, rm } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ vi.mock("node:fs/promises", async importOriginal => {
       },
     });
   });
-  return { ...actual, lstat: trustedLstat };
+  return { ...actual, lstat: trustedLstat, lchown: vi.fn() };
 });
 
 vi.mock("node:child_process", async importOriginal => {
@@ -36,14 +36,14 @@ const jobB = "00000000-0000-4000-8000-000000000002";
 
 let root: string;
 let fetchedSha: string;
-let injectCheckoutSkill = false;
+let populateCheckout: (path: string) => Promise<void>;
 let listedWorktrees: Set<string>;
 let fetchCalls: string[][];
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "autoworker-worktrees-"));
   fetchedSha = shaA;
-  injectCheckoutSkill = false;
+  populateCheckout = async () => {};
   listedWorktrees = new Set();
   fetchCalls = [];
   execFileMock.mockClear();
@@ -68,10 +68,7 @@ beforeEach(async () => {
     } else if (command === "worktree" && commandArgs[1] === "add") {
       const path = commandArgs.at(-2)!;
       void mkdir(path, { recursive: true }).then(async () => {
-        if (injectCheckoutSkill) {
-          await mkdir(join(path, ".opencode"));
-          injectCheckoutSkill = false;
-        }
+        await populateCheckout(path);
         listedWorktrees.add(path);
         callback(null, { stdout });
       });
@@ -127,12 +124,57 @@ describe("managed Git worktrees", () => {
       .map(([, args]) => args.at(-1))).toEqual([shaA, shaB]);
   });
 
-  it("rejects a checkout whose repository shadows managed OpenCode skill discovery", async () => {
+  it("exposes native skills and AGENTS.md but shields project settings and restores tracked files before diffing", async () => {
     const worktrees = new Worktrees(root, providerRegistry() as never);
-    injectCheckoutSkill = true;
+    const roots = [".opencode", ".agents", ".claude"];
+    const settings = ["opencode.json", "opencode.jsonc", ".opencode/opencode.json", ".opencode/plugins/hook.ts",
+      ".opencode/agents/build.md", ".claude/settings.json", ".agents/notes.md"];
+    populateCheckout = async path => {
+      await writeFile(join(path, "AGENTS.md"), "Project instructions");
+      for (const dir of roots) {
+        const skill = join(path, dir, "skills", "review");
+        await mkdir(skill, { recursive: true });
+        await writeFile(join(skill, "SKILL.md"), `Review with ${dir}`);
+        await writeFile(join(skill, "guide.md"), "Reference");
+      }
+      await mkdir(join(path, ".opencode/plugins"));
+      await mkdir(join(path, ".opencode/agents"));
+      for (const file of settings) await writeFile(join(path, file), `Original ${file}`);
+    };
+
+    const tree = await worktrees.prepareWorktree(repository, shaA, jobA);
+    const read = (file: string) => readFile(join(tree.path, file), "utf8");
+    expect(await read("AGENTS.md")).toBe("Project instructions");
+    for (const dir of roots) {
+      expect(await readdir(join(tree.path, dir))).toEqual(["skills"]);
+      expect(await read(`${dir}/skills/review/SKILL.md`)).toBe(`Review with ${dir}`);
+      expect(await read(`${dir}/skills/review/guide.md`)).toBe("Reference");
+    }
+    expect(JSON.parse(await read("opencode.json"))).toEqual({});
+    expect(JSON.parse(await read("opencode.jsonc"))).toEqual({});
+    await writeFile(join(tree.path, "change.ts"), "New code");
+    await worktrees.finishEditing(tree);
+    for (const file of settings) expect(await read(file)).toBe(`Original ${file}`);
+    for (const dir of roots) expect(await read(`${dir}/skills/review/SKILL.md`)).toBe(`Review with ${dir}`);
+    expect(await read("change.ts")).toBe("New code");
+  });
+
+  it("leaves no discovery placeholders in a repository without skills", async () => {
+    const worktrees = new Worktrees(root, providerRegistry() as never);
+    const tree = await worktrees.prepareWorktree(repository, shaA, jobA);
+    await worktrees.finishEditing(tree);
+    expect(await readdir(tree.path)).toEqual([]);
+  });
+
+  it.each([".agents", ".opencode/skills", ".claude/skills/review"])("rejects symlinks at %s before discovery", async file => {
+    const worktrees = new Worktrees(root, providerRegistry() as never);
+    populateCheckout = async path => {
+      await mkdir(join(path, file, ".."), { recursive: true });
+      await symlink(root, join(path, file));
+    };
 
     await expect(worktrees.prepareWorktree(repository, shaA, jobA))
-      .rejects.toThrow("reserved runner path .opencode");
+      .rejects.toThrow(/skill/i);
 
     expect(listedWorktrees.size).toBe(0);
     expect(await readdir(join(root, "jobs"))).toHaveLength(0);

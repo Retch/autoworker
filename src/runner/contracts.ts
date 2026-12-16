@@ -1,5 +1,4 @@
 import type { MainConfig, SourceConfig } from "../config/schema.js";
-import type { PreparedSkills } from "../skills/lock.js";
 
 /** Source comes from the resolved target binding, never from webhook URLs. */
 export interface RepositoryRef {
@@ -22,7 +21,6 @@ export interface AgentRequest {
   mode: "code" | "answer";
   instructions: string;
   task: string;
-  skills: PreparedSkills;
   deadlineSeconds: number;
 }
 

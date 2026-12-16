@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lchown, lstat, mkdir, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, lchown, lstat, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { repositoryKey } from "../config/resolve.js";
@@ -58,6 +58,33 @@ export async function assignAgentOwnership(path: string): Promise<void> {
 async function assignCheckoutFiles(path: string): Promise<void> {
   for (const entry of await readdir(path)) {
     if (entry !== ".git") await assignAgentOwnership(join(path, entry));
+  }
+}
+
+/** Hide project configuration from OpenCode without changing the later Git diff. */
+async function prepareDiscovery(checkout: string, originals: string): Promise<void> {
+  await mkdir(originals, { mode: 0o700 });
+  const entries = await readdir(checkout);
+  for (const name of [...configFiles, ...configDirectories]) {
+    if (entries.includes(name)) await rename(join(checkout, name), join(originals, name));
+  }
+  await assignCheckoutFiles(checkout);
+  for (const name of configFiles) await writeFile(join(checkout, name), "{}\n", { flag: "wx", mode: 0o444 });
+  for (const name of configDirectories) {
+    const directory = join(checkout, name);
+    await mkdir(directory, { mode: 0o755 });
+    if (!entries.includes(name)) continue;
+    const original = join(originals, name);
+    if (!(await lstat(original)).isDirectory()) throw new Error(`Invalid skill discovery directory: ${name}`);
+    if (!(await readdir(original)).includes("skills")) continue;
+    await cp(join(original, "skills"), join(directory, "skills"), {
+      recursive: true,
+      filter: async source => {
+        const info = await lstat(source);
+        if (!info.isDirectory() && !info.isFile()) throw new Error("Repository skills cannot contain links or special files.");
+        return true;
+      },
+    });
   }
 }
 
@@ -185,11 +212,9 @@ export class Worktrees {
     await mkdir(runtimePath, { mode: 0o711 });
     try {
       await workerGit(cache, ["worktree", "add", "--detach", "--", path, baseSha]);
-      await assertAbsent(path, [...configFiles, ...configDirectories, ".npmrc", "node_modules"]);
-      await assignCheckoutFiles(path);
-      for (const name of configDirectories) await mkdir(join(path, name), { mode: 0o555 });
-      for (const name of configFiles) await writeFile(join(path, name), "{}\n", { flag: "wx", mode: 0o444 });
-      // Protect .git and the blocked discovery entries, while allowing normal repository edits.
+      await assertAbsent(path, [".npmrc", "node_modules"]);
+      await prepareDiscovery(path, join(runtimePath, "originals"));
+      // Sticky checkout protects .git and the worker-owned discovery paths.
       await chmod(path, 0o1777);
       return { jobId, path, runtimePath, baseSha };
     } catch (error) {
@@ -258,6 +283,10 @@ export class Worktrees {
     }
     for (const name of [...configFiles, ...configDirectories]) {
       await rm(join(worktree.path, name), { recursive: true, force: true });
+    }
+    const originals = join(worktree.runtimePath, "originals");
+    for (const name of await readdir(originals)) {
+      await rename(join(originals, name), join(worktree.path, name));
     }
   }
 

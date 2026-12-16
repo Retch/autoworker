@@ -14,6 +14,7 @@ flowchart LR
     DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
     W -->|"before linked coding: verify MR and source branch against stored head"| API
     W -->|"ACP stdio; feedback permissions set by workflow and approval"| ACP["OpenCode ACP child"]
+    REPO["Target repository checkout"] -->|"AGENTS.md and native project skills"| ACP
     ACP -->|"implementation or one feedback reply with optional edits"| W
     W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
     CHECK -->|"candidate and passed / failed / not_run"| W
@@ -186,10 +187,19 @@ See [the full GitLab example](examples/config/), [configuration schemas](schemas
 and [the authoring skill](.agents/skills/autoworker-config/SKILL.md). Add
 feedback handling only when the pilot needs issue or merge-request comments:
 reuse the example's full profile and add its feedback workflow and binding.
-Likewise, add skills only when a workflow needs them. A local skill needs both
-a catalog entry and its own directory containing `SKILL.md`; a remote skill
-needs a reviewed, committed `skills.lock.yaml`. Do not copy the whole example
-tree just to start an issue-only pilot.
+
+Put project instructions in `AGENTS.md` and optional skills in the **target
+repository**, for example `.agents/skills/code-review/SKILL.md`. OpenCode
+discovers `.agents/skills/`, `.claude/skills/` and `.opencode/skills/` at the
+checkout root and decides which skills to load. Give each skill a clear
+`description`. No skills are required. Profiles contain the model, instructions
+and permitted actions; they do not select skills.
+
+The worker uses the same commit for code and skills, including the MR head
+for review work. Review changes to instructions and skills accordingly.
+Project plugins, MCP servers and runner settings are excluded from discovery.
+See [worker isolation](docs/operations/worker-boundaries.md#repository-skills)
+and the [upgrade procedure](docs/operations/pilot.md#coordinated-runtime-upgrade).
 
 Attach a project-specific check as `action.check` (an argv array) when the
 pilot requires one. If no check is configured, the job reports `not_run`.
@@ -219,8 +229,8 @@ autoworker workflow simulate --config examples/config --binding pilot-implement 
 The CLI accepts global `--config <directory>`, `--output json|text`,
 `--non-interactive`, and `--help` (also `-h`). `config validate` accepts
 `--revision`; `config diff` accepts `--revision` and `--base-revision`;
-`config apply` requires `--revision` and `--expect-revision`; `skills lock`
-accepts `--update`; `workflow simulate` requires `--binding` and `--event` and
+`config apply` requires `--revision` and `--expect-revision`;
+`workflow simulate` requires `--binding` and `--event` and
 accepts `--revision`; `workflow export` requires a full `--revision` SHA and a
 workflow ID; `jobs list` accepts `--before`, `jobs get` and `jobs cancel`
 require a job ID, and `jobs wait` requires a job ID and whole-number
@@ -231,28 +241,21 @@ Pass `--config <config-checkout>` to point configuration commands at the
 separate configuration repository. `config validate` and `workflow simulate` read its
 working tree unless given `--revision <ref>`. `config diff` compares the YAML
 in the working tree with `HEAD`; use `--revision <ref>` for a committed
-candidate and `--base-revision <ref|none>` for a different baseline. Review
-supporting files, including local skill files, in Git as well. Only activate a
+candidate and `--base-revision <ref|none>` for a different baseline. Only activate a
 reviewed commit by its full SHA with an expected active revision (the previous
 full SHA, or `none` for first activation); never activate a working tree.
 In simulation, `requestedBinding` identifies the binding used to select the
 source for the sanitized payload. The production router can select a different binding.
 `winner` reports the selected workflow's filters, target, action (including
-any check command), approval delay, and required and optional skills. An
+any check command), and approval delay. An
 ignored event has `winner: null` and a reason code. Simulation performs no
 network, live approval, enqueue, or runner operations; its `liveChecks` field
 is always `not_run`.
 
-Run `skills lock` from the application checkout with
-`--config <config-checkout>` to resolve new and changed remote skills.
-`--update` also refreshes unchanged movable references. Review and commit
-`skills.lock.yaml`; neither command activates a revision.
 `workflow export --revision <sha> <workflow-id>` emits a versioned manifest
-containing the workflow, its profile, and selected skill dependencies. Restore
+containing only the workflow and its profile. Restore
 each `files` entry at its `path` using its `encoding` and Git `mode`. Add
 your own sources and bindings in the destination configuration repository.
-Use dedicated directories for local skills: export rejects directories that
-would include installation bindings, sources, or other configuration.
 Keep credentials out of profiles and skills as well as out of workflow YAML.
 
 ## Operate the pilot
@@ -339,8 +342,9 @@ The fake ACP process tests rely on POSIX process-group signals. Run them on
 Linux (or another compatible POSIX host); they do not launch a real model.
 
 The runner suites cover fake-ACP protocol/cancellation behavior, target-branch
-and exact MR-head worktree selection, blocked checkout skill discovery, and
-cleanup/reconciliation decisions. Git process calls are stubbed in the
+and exact MR-head worktree selection, native skill visibility, isolation and
+restoration of project settings, and cleanup/reconciliation decisions.
+Git process calls are stubbed in the
 worktree suite. The PostgreSQL pending-branch suite covers recovery after an
 accepted push and cancellation before draft creation, but it does not kill a
 child worker process at the external-write boundary.

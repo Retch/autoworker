@@ -8,7 +8,6 @@ import { runAgent } from "../../src/runner/acp-stdio.js";
 import { RunnerError } from "../../src/runner/process.js";
 import { runCheck } from "../../src/worker/check.js";
 import { commitChanges, remoteHead } from "../../src/worker/git.js";
-import { prepareProfileSkills } from "../../src/skills/lock.js";
 import {
   approvedIssue, binding, botReview, comment, job, resolvedConfig, revision, source, workflow,
 } from "../support/fixtures.js";
@@ -35,7 +34,6 @@ vi.mock("../../src/worker/git.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/worker/git.js")>();
   return { ...actual, commitChanges: vi.fn(), remoteHead: vi.fn() };
 });
-vi.mock("../../src/skills/lock.js", () => ({ prepareProfileSkills: vi.fn() }));
 vi.mock("../../src/config/resolve.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/config/resolve.js")>();
   return { ...actual, resolveConfig: vi.fn() };
@@ -120,7 +118,6 @@ async function runScenario(options: ScenarioOptions) {
       action: { type: "handle_feedback", ...(options.check ? { check: options.check } : {}) },
     }),
   });
-  const selectedBinding = isReviewAction ? feedback : implementation;
   const link = (options.linked ?? isReviewAction) ? {
     branch,
     workItemSourceId: source.id,
@@ -202,7 +199,6 @@ async function runScenario(options: ScenarioOptions) {
   const monitorController = new AbortController();
   vi.mocked(resolveConfig).mockReturnValue(resolvedConfig([implementation, feedback]));
   vi.mocked(remoteHead).mockResolvedValue(options.branchHead === undefined ? sha : options.branchHead);
-  vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
   vi.mocked(runAgent).mockImplementation(async () => {
     if (options.runnerError) throw options.runnerError;
     if (options.cancelDuringRunner) {
@@ -225,8 +221,7 @@ async function runScenario(options: ScenarioOptions) {
   publisherMock.resume.mockResolvedValue(options.publisherOutcome ?? "succeeded");
   if (options.publisherError) publisherMock.resume.mockRejectedValue(options.publisherError);
 
-  const acceptedSnapshot = {};
-  const configLoad = vi.fn(async () => acceptedSnapshot);
+  const configLoad = vi.fn(async () => ({}));
   const readModelKey = vi.fn(async () => "model-key");
   const onRunnerCleanupUnconfirmed = vi.fn();
   const worker = new RunWorker({
@@ -261,8 +256,8 @@ async function runScenario(options: ScenarioOptions) {
     error = caught;
   }
   return {
-    result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedBinding, selectedReview, worktree,
-    recordRunnerStarting, recordRunnerStopped, configLoad, acceptedSnapshot, monitorStop,
+    result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedReview, worktree,
+    recordRunnerStarting, recordRunnerStopped, configLoad, monitorStop,
     readModelKey, onRunnerCleanupUnconfirmed, error,
   };
 }
@@ -280,7 +275,6 @@ describe("review worker orchestration", () => {
     expect(state.recordRunnerStarting.mock.invocationCallOrder[0])
       .toBeLessThan(vi.mocked(runAgent).mock.invocationCallOrder[0]);
     expect(state.readModelKey).toHaveBeenCalledWith("openai");
-    expect(prepareProfileSkills).toHaveBeenCalledWith(state.acceptedSnapshot, state.selectedBinding.profile.id);
     expect(commitChanges).not.toHaveBeenCalled();
     expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
     expect(state.worktrees.stageReply).toHaveBeenCalledOnce();

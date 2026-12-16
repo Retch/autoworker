@@ -11,7 +11,6 @@ import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
 import { commitChanges, pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
 import { Publisher } from "../../src/worker/publish.js";
-import { prepareProfileSkills } from "../../src/skills/lock.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { runCheck } from "../../src/worker/check.js";
 import { RunControl } from "../../src/worker/control.js";
@@ -23,7 +22,6 @@ vi.mock("../../src/worker/git.js", () => ({
   pushCandidate: vi.fn(),
 }));
 vi.mock("../../src/runner/acp-stdio.js", () => ({ runAgent: vi.fn() }));
-vi.mock("../../src/skills/lock.js", () => ({ prepareProfileSkills: vi.fn() }));
 vi.mock("../../src/worker/check.js", () => ({ runCheck: vi.fn() }));
 vi.mock("../../src/runner/process.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/runner/process.js")>();
@@ -721,7 +719,6 @@ describe("durable pending bot-branch ownership", () => {
       limits: { codingDeadlineSeconds: 60 },
       main: { runner: { command: "opencode", args: [] } },
     } as never);
-    vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
     vi.mocked(runAgent).mockResolvedValue({ stopReason: "end_turn", output: "" } as never);
     vi.mocked(commitChanges).mockResolvedValue(null);
     vi.mocked(runCheck).mockResolvedValue(checkPass);

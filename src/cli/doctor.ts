@@ -34,7 +34,7 @@ async function probeLaunch(config: ResolvedConfig, model: string, key: string): 
     await probeAgent({
       worktree: { jobId: "doctor", path, runtimePath, baseSha: "" }, runner: config.main.runner,
       model, modelApiKey: key, mode: "answer", instructions: "", task: "",
-      skills: { required: [], optional: [] }, deadlineSeconds: 30,
+      deadlineSeconds: 30,
     }, new AbortController().signal);
   } catch (error) {
     remove = !(error instanceof RunnerError && error.code === "ACP_CLEANUP_UNCONFIRMED");

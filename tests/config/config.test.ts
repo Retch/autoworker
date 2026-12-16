@@ -26,8 +26,6 @@ const exampleFiles = [
   "workflows/feedback.yaml",
   "bindings/pilot-implement.yaml",
   "bindings/pilot-feedback.yaml",
-  "skills/catalog.yaml",
-  "skills.lock.yaml",
 ] as const;
 
 const baseFiles = new Map<string, string>([
@@ -47,8 +45,6 @@ const baseFiles = new Map<string, string>([
     "approval:", "  label: agent:ready", "action:", "  type: implement",
   ].join("\n")],
   ["bindings/pilot.yaml", "id: pilot\nworkflow: implement\nslots:\n  issues: pilot\n  target: pilot\n"],
-  ["skills/catalog.yaml", "skills: {}\n"],
-  ["skills.lock.yaml", "skills: {}\n"],
 ]);
 
 function snapshot(overrides: Readonly<Record<string, string | null | undefined>> = {}): ConfigSnapshot {
@@ -120,8 +116,6 @@ describe("V1 configuration regression coverage", () => {
       permittedActions: ["implement"],
     });
     expect(config.workflows.has("feedback")).toBe(false);
-    expect(config.catalog).toEqual({ skills: {} });
-    expect(config.lock).toEqual({ skills: {} });
     expect(config.limits).toEqual(DEFAULT_LIMITS);
     expect(source).toBeDefined();
 
@@ -143,7 +137,6 @@ describe("V1 configuration regression coverage", () => {
       },
     });
     if (decision.kind !== "matched") throw new Error("expected issue-only binding to match");
-    expect(decision.binding.profile.skills).toBeUndefined();
     expect(decision.binding.workItems).toBe(decision.binding.repository);
   });
 
@@ -197,48 +190,13 @@ describe("V1 configuration regression coverage", () => {
       .toMatchObject({ file: "bindings/pilot.yaml", fieldPath: "/slots/target" });
   });
 
-  it("distinguishes an omitted skill from a referenced skill missing from the catalog", async () => {
-    const lean = await loadIssueOnlyExample();
-    expect(validateConfig(lean)).toEqual([]);
-    expect(resolveConfig(lean).catalog).toEqual({ skills: {} });
-
-    const missingLocal = snapshot({
-      "profiles/pilot.yaml": [
-        "id: pilot",
-        "model: openai/gpt-5.2",
-        "instructions: Make the smallest change that solves the issue. Leave merging to the reviewers.",
-        "permittedActions: [implement]",
-        "skills:",
-        "  required: [local-guidance]",
-      ].join("\n"),
-    });
-    expect(diagnosticFor(missingLocal, "SKILL_NOT_FOUND"))
-      .toMatchObject({ file: "profiles/pilot.yaml", fieldPath: "/skills/required/0" });
-  });
-
-  it("requires a committed lock for a referenced remote skill", () => {
+  it("rejects obsolete profile skill selections instead of silently ignoring them", () => {
     const value = snapshot({
-      "profiles/pilot.yaml": [
-        "id: pilot",
-        "model: openai/gpt-5.2",
-        "instructions: Use the task context.",
-        "permittedActions: [implement]",
-        "skills:",
-        "  required: [remote-guidance]",
-      ].join("\n"),
-      "skills/catalog.yaml": [
-        "skills:",
-        "  remote-guidance:",
-        "    source: github",
-        "    repository: example/guidance",
-        "    path: skills/guidance",
-        "    ref: main",
-      ].join("\n"),
+      "profiles/pilot.yaml": `${baseFiles.get("profiles/pilot.yaml")}\nskills:\n  required: [guidance]\n`,
     });
-    expect(diagnosticFor(value, "SKILL_LOCK_MISSING"))
-      .toMatchObject({ file: "profiles/pilot.yaml", fieldPath: "/skills/required/0" });
+    expect(diagnosticFor(value, "UNKNOWN_FIELD"))
+      .toMatchObject({ file: "profiles/pilot.yaml", fieldPath: "/skills" });
   });
-
 
   it("keeps a disabled binding resolvable but never selects it", () => {
     const value = snapshot({

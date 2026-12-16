@@ -2,8 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MainConfig } from "../../src/config/schema.js";
 import type { AgentRequest } from "../../src/runner/contracts.js";
 import { spawnAgent } from "../../src/runner/process.js";
-import { makeBundle } from "../../src/skills/bundle.js";
-import type { PreparedSkill } from "../../src/skills/lock.js";
 
 const fsMock = vi.hoisted(() => ({
   chmod: vi.fn(async (..._args: unknown[]) => undefined),
@@ -45,28 +43,10 @@ const baseRequest: AgentRequest = {
   model: "openai/test-model",
   modelApiKey: "test-model-key",
   mode: "code",
-  instructions: "Follow the selected skills.",
+  instructions: "Follow project conventions.",
   task: "Make the requested change.",
-  skills: { required: [], optional: [] },
   deadlineSeconds: 60,
 };
-
-function preparedSkill(name: string): PreparedSkill {
-  const instructions = `Instructions for ${name}.`;
-  const bundle = makeBundle([{
-    path: "SKILL.md",
-    mode: "100644",
-    content: Buffer.from(`---\nname: ${name}\ndescription: Test skill ${name}.\n---\n\n${instructions}\n`),
-  }], name);
-  return {
-    id: name,
-    name,
-    commit: "a".repeat(40),
-    sha256: bundle.sha256,
-    directory: `/locked/${name}`,
-    bundle,
-  };
-}
 
 describe("isolated ACP process preparation", () => {
   beforeEach(() => {
@@ -86,31 +66,20 @@ describe("isolated ACP process preparation", () => {
     spawnMock.mockReturnValue({ pid: 12345 });
   });
 
-  it("stages only selected skills into their managed discovery locations and grants optional skill use explicitly", async () => {
-    const required = preparedSkill("required-guidance");
-    const selectedOptional = preparedSkill("optional-review");
-    const ignoredOptional = preparedSkill("not-selected");
-    const request: AgentRequest = {
-      ...baseRequest,
-      skills: { required: [required], optional: [selectedOptional] },
-    };
-
-    await spawnAgent(request, new AbortController().signal);
-
-    const writes = fsMock.writeFile.mock.calls.map(([path, body]) => [String(path), String(body)]);
-    expect(writes).toContainEqual([
-      "/worker/jobs/hash-job/managed/required/required-guidance/SKILL.md",
-      required.bundle.files[0].content.toString(),
-    ]);
-    expect(writes).toContainEqual([
-      "/worker/jobs/hash-job/managed/skills/optional-review/SKILL.md",
-      selectedOptional.bundle.files[0].content.toString(),
-    ]);
-    expect(writes.some(([path]) => path.includes(ignoredOptional.name))).toBe(false);
-    const config = writes.find(([path]) => path.endsWith("/managed/config/opencode/opencode.json"))?.[1];
-    expect(config).toContain('"skills":["/worker/jobs/hash-job/managed/skills"]');
-    expect(config).toContain('"resource":"optional-review"');
-    expect(config).not.toContain(ignoredOptional.name);
+  it.each(["answer", "code"] as const)("permits native skill use in %s mode without opening plugins or MCP", async mode => {
+    await spawnAgent({ ...baseRequest, mode }, new AbortController().signal);
+    const config = JSON.parse(String(fsMock.writeFile.mock.calls.find(([file]) => String(file).endsWith("opencode.json"))?.[1]));
+    expect(config.skills).toBeUndefined();
+    expect(config.permissions).toContainEqual({ action: "skill", resource: "*", effect: "allow" });
+    expect(config.policies).not.toContainEqual({ action: "skill.use", resource: "*", effect: "deny" });
+    for (const action of ["plugin.use", "mcp.use"]) {
+      expect(config.policies).toContainEqual({ action, resource: "*", effect: "deny" });
+    }
+    if (mode === "answer") {
+      for (const resource of ["edit:*", "shell:*"]) {
+        expect(config.policies).toContainEqual({ action: "tool.use", resource, effect: "deny" });
+      }
+    }
     expect(fsMock.chmod).toHaveBeenCalledWith(
       "/worker/jobs/hash-job/managed",
       0o555,
@@ -124,17 +93,5 @@ describe("isolated ACP process preparation", () => {
     expect(spawnOptions.env.OPENAI_API_KEY).toBe("test-model-key");
     expect(spawnOptions.env.GITLAB_TOKEN).toBeUndefined();
     expect(spawnOptions.env.AUTOWORKER_DATABASE_URL).toBeUndefined();
-  });
-
-  it("rejects a selected skill whose staged bundle identity does not match its approved digest", async () => {
-    const selected = preparedSkill("tampered-skill");
-    const request: AgentRequest = {
-      ...baseRequest,
-      skills: { required: [], optional: [{ ...selected, sha256: "f".repeat(64) }] },
-    };
-
-    await expect(spawnAgent(request, new AbortController().signal))
-      .rejects.toMatchObject({ code: "ACP_SKILL_INTEGRITY_ERROR" });
-    expect(spawnMock).not.toHaveBeenCalled();
   });
 });

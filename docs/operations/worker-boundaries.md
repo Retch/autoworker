@@ -39,6 +39,28 @@ advertises base model IDs in `model.currentValue` and variants separately in
 `effort.currentValue`. Rootless support, confinement, and behavior of the
 pinned package are pending runtime verification.
 
+## Repository skills
+
+OpenCode discovers skills in `.agents/skills/`, `.claude/skills/` and
+`.opencode/skills/` at the root of the job checkout. `AGENTS.md` remains
+available. Use a directory per skill with a `SKILL.md` description and any
+supporting files. [OpenCode](https://opencode.ai/docs/skills/) handles
+discovery and selection. A project without skills needs no setup.
+
+Treat project instructions as part of the code under review. A review job
+uses the fetched MR head, including any changes to its skills. A fresh
+checkout on retry can see different skills if the selected commit changes.
+Skills do not change tool permissions, approval checks or publication rules.
+
+Before ACP starts, the worker moves the three discovery directories and
+root `opencode.json` / `opencode.jsonc` into a worker-only directory. It
+exposes only the skill subtrees in worker-owned directories and supplies
+empty project config files. Symlinks in skill trees or in place of a
+discovery directory fail preparation. Project plugins, agent definitions,
+MCP settings and permission overrides stay hidden. The runner also denies
+plugins and MCP by policy. Before computing a candidate diff, the worker
+restores the original paths so filtering cannot publish deletions.
+
 ## Task 7 and Task 8 integration
 
 - Construct `RuntimeQueue` with the same database schema as pg-boss (default
@@ -313,8 +335,9 @@ never interpreted as an empty result.
   making a fresh worktree from that SHA. Provider outages remain retryable;
   a missing branch, changed head, changed target, owner mismatch, or unresolved
   submission stops adoption.
-- The new job uses its accepted configuration, profile, skills, credentials,
-  and work-item context. A candidate must have the verified pending SHA as its
+- The new job uses its accepted configuration, profile, credentials and
+  work-item context, with skills from the verified pending commit.
+  A candidate must have the verified pending SHA as its
   parent. Publication uses the existing ordinary non-forced push and exact
   old-OID hook. A no-change adoption still runs the current configured check
   against the confirmed commit; a failed check prevents draft creation. A

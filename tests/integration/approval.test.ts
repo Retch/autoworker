@@ -48,8 +48,6 @@ function configSnapshot(
         "  label: agent:ready", approvalDelay, "action:", "  type: implement",
       ].filter(Boolean).join("\n")],
       [`bindings/${bindingId}.yaml`, `id: ${bindingId}\nworkflow: implement\nslots:\n  issues: gitlab\n  target: gitlab\n`],
-      ["skills/catalog.yaml", "skills: {}\n"],
-      ["skills.lock.yaml", "skills: {}\n"],
     ]),
   };
 }

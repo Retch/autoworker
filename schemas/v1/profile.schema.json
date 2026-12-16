@@ -12,18 +12,9 @@
       "minItems": 1,
       "uniqueItems": true,
       "items": { "enum": ["implement", "handle_feedback", "reply"] }
-    },
-    "skills": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "required": { "$ref": "#/definitions/skillList" },
-        "optional": { "$ref": "#/definitions/skillList" }
-      }
     }
   },
   "definitions": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
-    "skillList": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/id" } }
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
   }
 }

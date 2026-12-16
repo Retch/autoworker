@@ -33,7 +33,6 @@ const baseRequest: AgentRequest = {
   mode: "code",
   instructions: "Preserve the existing behavior.",
   task: "Make the requested change.",
-  skills: { required: [], optional: [] },
   deadlineSeconds: 30,
 };
 
@@ -73,7 +72,7 @@ beforeEach(() => {
         newline = stderrPartial.indexOf("\n");
       }
     });
-    return { subprocess: child, managed: "/fake/managed", required: "/fake/required" };
+    return child;
   });
 });
 
@@ -100,27 +99,6 @@ describe("ACP stdio runner with fake ACP child", () => {
 
     await expect(runAgent(baseRequest, new AbortController().signal))
       .rejects.toMatchObject({ code: "ACP_AUTH_REQUIRED" });
-  });
-
-  it("places required skill instructions in order and omits optional skill bodies from the prompt", async () => {
-    const request: AgentRequest = {
-      ...baseRequest,
-      skills: {
-        required: [
-          { name: "first-required", bundle: { instructions: "FIRST_REQUIRED_INSTRUCTIONS" } },
-          { name: "second-required", bundle: { instructions: "SECOND_REQUIRED_INSTRUCTIONS" } },
-        ],
-        optional: [
-          { name: "optional-skill", bundle: { instructions: "OPTIONAL_BODY_MUST_NOT_ENTER_PROMPT" } },
-        ],
-      } as AgentRequest["skills"],
-    };
-
-    await runAgent(request, new AbortController().signal);
-    const prompt = await promptStarted.promise;
-
-    expect(prompt.indexOf("FIRST_REQUIRED_INSTRUCTIONS")).toBeLessThan(prompt.indexOf("SECOND_REQUIRED_INSTRUCTIONS"));
-    expect(prompt).not.toContain("OPTIONAL_BODY_MUST_NOT_ENTER_PROMPT");
   });
 
   it("cancels the fake ACP process group after an explicitly observed prompt start", async () => {

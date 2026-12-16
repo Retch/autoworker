@@ -44,19 +44,9 @@ export async function simulate(repo: ConfigRepository, bindingId: string, file: 
       action: route.action,
       grantsApproval: route.grantsApproval,
       approvalWaitSeconds: route.binding.approvalWaitSeconds,
-      skills: {
-        required: route.binding.profile.skills?.required ?? [], optional: route.binding.profile.skills?.optional ?? [],
-      },
     } : null,
     liveChecks: "not_run",
   };
-}
-
-interface ExportFile {
-  path: string;
-  mode: "100644" | "100755";
-  encoding: "utf8" | "base64";
-  content: string;
 }
 
 export async function exportWorkflow(repo: ConfigRepository, revision: string, id: string) {
@@ -67,35 +57,11 @@ export async function exportWorkflow(repo: ConfigRepository, revision: string, i
   const workflow = config.workflows.get(id);
   if (!workflow) throw new CliError("WORKFLOW_NOT_FOUND", "The requested workflow does not exist.");
   const profile = config.profiles.get(workflow.profile)!;
-  const ids = [...(profile.skills?.required ?? []), ...(profile.skills?.optional ?? [])].sort();
-  const files = new Map<string, ExportFile>();
-  const addYaml = (path: string, data: unknown) =>
-    files.set(path, { path, mode: "100644", encoding: "utf8", content: stringify(data) });
-  addYaml(`workflows/${id}.yaml`, workflow);
-  addYaml(`profiles/${profile.id}.yaml`, profile);
-  if (ids.length) addYaml("skills/catalog.yaml", { skills: Object.fromEntries(ids.map(id => [id, config.catalog.skills[id]])) });
-  const remoteIds = ids.filter(id => config.catalog.skills[id].source !== "local");
-  if (remoteIds.length) addYaml("skills.lock.yaml", { skills: Object.fromEntries(remoteIds.map(id => [id, config.lock.skills[id]])) });
-  for (const id of ids) {
-    const source = config.catalog.skills[id];
-    if (source.source !== "local") continue;
-    if (source.path === "." || /^(?:bindings|sources|profiles|workflows)(?:\/|$)/u.test(source.path)) {
-      throw new CliError("UNSAFE_SKILL_EXPORT_PATH", `Move local skill ${id} to a dedicated directory before exporting it.`);
-    }
-    let bundle;
-    try {
-      bundle = await snapshot.readSkill!(source.path);
-    } catch {
-      throw new CliError("LOCAL_SKILL_UNREADABLE", `Local skill ${id} could not be read at the requested revision.`);
-    }
-    for (const file of bundle.files) {
-      const path = `${source.path}/${file.path}`;
-      if (path === "skills/catalog.yaml") {
-        throw new CliError("UNSAFE_SKILL_EXPORT_PATH", `Local skill ${id} includes the installation-wide skill catalog.`);
-      }
-      files.set(path, { path, mode: file.mode, encoding: "base64", content: file.content.toString("base64") });
-    }
-  }
-  return { format: "autoworker-workflow-v1", revision, workflowId: id,
-    files: [...files.values()].sort((a, b) => a.path < b.path ? -1 : a.path === b.path ? 0 : 1) };
+  return {
+    format: "autoworker-workflow-v1", revision, workflowId: id,
+    files: [
+      { path: `profiles/${profile.id}.yaml`, mode: "100644", encoding: "utf8", content: stringify(profile) },
+      { path: `workflows/${id}.yaml`, mode: "100644", encoding: "utf8", content: stringify(workflow) },
+    ],
+  };
 }

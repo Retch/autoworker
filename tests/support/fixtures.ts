@@ -230,8 +230,6 @@ export function resolvedConfig(
     profiles,
     workflows,
     bindings: new Map(bindings.map(resolved => [resolved.binding.id, resolved])),
-    catalog: { skills: {} },
-    lock: { skills: {} },
     ...overrides,
   };
 }

@@ -37,8 +37,7 @@ export async function workingSnapshot(directory: string): Promise<ConfigSnapshot
     }
   }
   await add("autoworker.yaml");
-  await add("skills.lock.yaml");
-  for (const folder of ["bindings", "profiles", "skills", "sources", "workflows"]) {
+  for (const folder of ["bindings", "profiles", "sources", "workflows"]) {
     const path = join(directory, folder);
     try {
       if (!(await lstat(path)).isDirectory()) {
@@ -111,7 +110,7 @@ export async function apply(repo: ConfigRepository, revision: string, expected: 
   } catch (error) {
     if (error instanceof ConfigValidationError || error instanceof ActiveRevisionConflict) throw error;
     throw new CliError("CONFIG_APPLY_FAILED",
-      "Check database access, writable configuration pins, and the availability of the locked skill bundles.");
+      "Check database access and writable configuration pins.");
   } finally {
     await pool.end();
   }

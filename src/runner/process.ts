@@ -2,7 +2,6 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { chmod, cp, lstat, mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { makeBundle, materializeBundle } from "../skills/bundle.js";
 import type { AgentRequest } from "./contracts.js";
 import { ACP_GID, ACP_UID, assertTrustedDirectory, assignAgentOwnership } from "./worktree.js";
 
@@ -39,7 +38,7 @@ export function spawnUnprivileged(command: string, args: readonly string[], cwd:
 
 export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
   assertRunnerAvailable();
-  const { runner, skills, worktree } = request;
+  const { runner, worktree } = request;
   const args = ["--yes", pinnedPackage, "--", "opencode", "acp"];
   if (runner.command !== "npx" || runner.transport !== "acp-stdio" ||
       args.length !== runner.args.length || args.some((value, i) => value !== runner.args[i])) {
@@ -62,7 +61,7 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
   if (!checkout.isDirectory() || checkout.uid !== 0 || (checkout.mode & 0o7777) !== 0o1777) {
     throw new RunnerError("ACP_WORKTREE_NOT_ISOLATED");
   }
-  // The trusted worktree reserves discovery paths before the unprivileged user can write.
+  // Only the worker can replace the filtered discovery paths.
   for (const name of [".opencode", ".agents", ".claude", "opencode.json", "opencode.jsonc", ".git"]) {
     const info = await lstat(join(worktree.path, name));
     if ((!info.isFile() && !info.isDirectory()) || info.uid !== 0 || (info.mode & 0o022) !== 0) {
@@ -71,8 +70,6 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
   }
   const home = join(worktree.runtimePath, "home");
   const managed = join(worktree.runtimePath, "managed");
-  const cwdSkills = join(managed, "skills");
-  const required = join(managed, "required");
   const configHome = join(managed, "config");
   const cache = join(home, "npm-cache");
   const tmp = join(home, "tmp");
@@ -83,33 +80,17 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
     await mkdir(directory, { mode: 0o700 });
     await assignAgentOwnership(directory);
   }
-  await mkdir(cwdSkills, { recursive: true, mode: 0o755 });
-  await mkdir(required, { mode: 0o755 });
   await mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o755 });
   await symlink(configHome, join(home, ".config"), "dir");
-  const names = new Set<string>();
-  for (const [directory, selected] of [[required, skills.required], [cwdSkills, skills.optional]] as const) {
-    for (const skill of selected) {
-      const verified = makeBundle(skill.bundle.files, skill.name);
-      if (verified.sha256 !== skill.sha256 || verified.name !== skill.name ||
-          verified.instructions !== skill.bundle.instructions || names.has(skill.name)) {
-        throw new RunnerError("ACP_SKILL_INTEGRITY_ERROR");
-      }
-      names.add(skill.name);
-      await materializeBundle(join(directory, skill.name), verified, true);
-    }
-  }
   const localTools = ["read", "glob", "grep", "skill", ...(request.mode === "code" ? ["edit", "shell"] : [])];
   await writeFile(join(configHome, "opencode", "opencode.json"), JSON.stringify({
     snapshots: false,
     update: "disable",
     formatter: false,
     lsp: false,
-    skills: [cwdSkills],
     permissions: [
       { action: "*", resource: "*", effect: "deny" },
       ...localTools.map(action => ({ action, resource: "*", effect: "allow" })),
-      { action: "external_directory", resource: `${managed}/*`, effect: "allow" },
     ],
     policies: [
       { action: "mcp.use", resource: "*", effect: "deny" },
@@ -120,8 +101,6 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
       { action: "integration.use", resource: provider, effect: "allow" },
       { action: "provider.use", resource: "*", effect: "deny" },
       { action: "provider.use", resource: provider, effect: "allow" },
-      { action: "skill.use", resource: "*", effect: "deny" },
-      ...skills.optional.map(skill => ({ action: "skill.use", resource: skill.name, effect: "allow" })),
       ...(request.mode === "answer" ? [
         { action: "tool.use", resource: "edit:*", effect: "deny" },
         { action: "tool.use", resource: "shell:*", effect: "deny" },
@@ -149,7 +128,7 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
     npm_config_globalconfig: join(configHome, "npmrc"),
     [keyName]: request.modelApiKey,
   });
-  return { subprocess, managed, required };
+  return subprocess;
 }
 
 function exited(child: ChildProcessWithoutNullStreams): boolean {

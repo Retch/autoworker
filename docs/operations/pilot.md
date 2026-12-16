@@ -58,7 +58,7 @@ checkout separate.
 ```bash
 state="$HOME/.local/share/autoworker"
 umask 077
-mkdir -p "$state"/{trust,skill-store,secrets/{dispatcher-gitlab,worker-gitlab,webhooks,models}}
+mkdir -p "$state"/{trust,secrets/{dispatcher-gitlab,worker-gitlab,webhooks,models}}
 git init --bare "$state/config.git"
 ```
 
@@ -66,10 +66,8 @@ Use `git init --bare` only for first setup. The bare repository is mounted
 read-only into both services. The activation operator uses that **same**
 repository read-write so `refs/autoworker/revisions/<sha>` pins and the Git
 objects behind them are immediately visible to both services. Do not replace
-the mounted directory, use independent clones, prune these refs, or remove
-staged skill bundles while the runtime database can refer to them. Keep the
-skill store private (`0700`), owned by the deployment account. Activation
-stages there; the trusted worker mounts it at the same container path.
+the mounted directory, use independent clones, or prune these refs while
+the runtime database can refer to them.
 
 Create these three external Podman secrets with distinct single-line
 passwords from the deployment secret manager. The `.initial-*` paths below
@@ -212,10 +210,18 @@ with a terminal diagnostic, `cancelReasonCode` remains null.
 
 ### Coordinated runtime upgrade
 
-For an upgrade that includes migration 006, 007 or 008, pause webhook intake and stop the
-worker before changing versions. Resolve or record every armed publication,
-then back up PostgreSQL, the worker runtime volume, the config repository, and
-the skill store together. Deploy matching dispatcher and worker versions. The
+Pause webhook intake. If upgrading from profile-managed skills, drain pending
+deliveries and jobs on the previous version. Move mandatory instructions to
+the profile and optional skills to the [target repository](worker-boundaries.md#repository-skills).
+Remove `skills` from profiles and retire `skills/catalog.yaml` and
+`skills.lock.yaml`. **Activate the cleaned configuration with the previous
+version before upgrading**: activation also reads the previous active revision
+to check binding compatibility. The new schema rejects `/skills`.
+The new worker needs no skill-store mount or `AUTOWORKER_SKILL_STORE`.
+
+Stop the worker before changing versions. Resolve or record every armed
+publication, then back up PostgreSQL, the worker runtime volume and the config
+repository together. Deploy matching dispatcher and worker versions. The
 dispatcher is the sole runtime migration owner: start it to apply migrations
 001–008 and pg-boss changes, verify `/readyz`, then start the matching worker.
 Do not run a second migration owner or start an older worker against the new
@@ -241,7 +247,7 @@ but cannot prove that the model service accepts generation requests.
 
 In the separate authoring checkout, start with [the example](../../examples/config/)
 and [authoring skill](../../.agents/skills/autoworker-config/SKILL.md).
-Review the diff, skill lock, target project and actor IDs before committing.
+Review the diff, target project and actor IDs before committing.
 Import the reviewed branch from a local trusted checkout or fetch it into the
 service's bare Git repository. The example below imports a local `main`;
 set `config_checkout` to that checkout's absolute path:
@@ -263,9 +269,9 @@ aw_admin() {
     --secret autoworker-dispatcher-db,mode=0400 \
     -e PGHOST=postgres -e PGDATABASE=autoworker -e PGUSER=autoworker_dispatcher \
     -e AUTOWORKER_PG_PASSWORD_FILE=/run/secrets/autoworker-dispatcher-db \
-    -e AUTOWORKER_CONFIG_DIR=/config -e AUTOWORKER_SKILL_STORE=/skill-store \
+    -e AUTOWORKER_CONFIG_DIR=/config \
     -e AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json \
-    -v "$state/config.git:/config:rw,z" -v "$state/skill-store:/skill-store:rw,z" \
+    -v "$state/config.git:/config:rw,z" \
     -v "$state/trust:/run/autoworker-trust:ro,z" \
     localhost/autoworker-dispatcher:v1 "$@"
 }
@@ -276,7 +282,7 @@ Use the full previous active commit SHA as the compare-and-set expectation on
 subsequent applies. Roll back only to a previously reviewed committed SHA,
 using the same expected-revision check; never activate a working tree. A
 conflicting activation reports `ACTIVE_REVISION_CONFLICT`. Activation validates
-PAT origin trust, stages locked skills, pins the commit, and atomically changes
+PAT origin trust, pins the commit, and atomically changes
 the pointer and revokes incompatible bindings. Already accepted jobs continue
 to reference their original committed revisions, subject to the live
 binding/approval fences.
@@ -523,8 +529,8 @@ Disable the GitLab webhook or pause the proxy route before a planned shutdown.
 `podman-compose down` stops and removes the services; do not pass `-v`.
 For Quadlet, stop `autoworker-worker.service`,
 `autoworker-dispatcher.service`, and `autoworker-postgres.service` with
-`systemctl --user stop`. Back up PostgreSQL, the runtime volume, the config
-Git repository with its pins, and the skill store together. Treat the runtime
+`systemctl --user stop`. Back up PostgreSQL, the runtime volume and the config
+Git repository with its pins together. Treat the runtime
 volume as sensitive: it contains repository data and pending artifacts. Delete
 these only when intentionally retiring the pilot and after resolving pending
 publication records.

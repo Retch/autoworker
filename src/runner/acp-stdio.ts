@@ -1,5 +1,4 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentRequest, AgentResult, StopReason } from "./contracts.js";
 import { RunnerError, spawnAgent, stopAgent } from "./process.js";
@@ -166,7 +165,7 @@ async function runSession(request: AgentRequest, signal: AbortSignal, initialize
   try {
     active.throwIfAborted();
     process = await spawnAgent(request, active);
-    connection = new AcpConnection(process.subprocess, params => {
+    connection = new AcpConnection(process, params => {
       const message = record(params);
       if (sessionId === undefined || message.sessionId !== sessionId) return;
       const update = record(message.update);
@@ -185,7 +184,6 @@ async function runSession(request: AgentRequest, signal: AbortSignal, initialize
     const session = record(await connection.request("session/new", {
       cwd: request.worktree.path,
       mcpServers: [],
-      additionalDirectories: [process.managed],
     }, startup));
     if (typeof session.sessionId !== "string" || !session.sessionId) throw new RunnerError("ACP_INVALID_SESSION");
     sessionId = session.sessionId;
@@ -209,10 +207,7 @@ async function runSession(request: AgentRequest, signal: AbortSignal, initialize
       completed = true;
       return { stopReason: "end_turn", output: "" };
     }
-    const requiredDirectory = process.required;
-    const required = request.skills.required.map(skill =>
-      `Required skill: ${skill.name}\nSupporting files: ${join(requiredDirectory, skill.name)}\n${skill.bundle.instructions}`);
-    const prompt = [{ type: "text", text: ["Profile instructions:", request.instructions, ...required, "Task:", request.task].join("\n\n") }];
+    const prompt = [{ type: "text", text: ["Profile instructions:", request.instructions, "Task:", request.task].join("\n\n") }];
     const response = record(await connection.request("session/prompt", { sessionId, prompt }, active));
     active.throwIfAborted();
     const stopReason = reasons.find(reason => reason === response.stopReason);
@@ -233,7 +228,7 @@ async function runSession(request: AgentRequest, signal: AbortSignal, initialize
             await delay(500);
           }
         } finally {
-          await stopAgent(process.subprocess);
+          await stopAgent(process);
         }
       }
     } catch (error) {

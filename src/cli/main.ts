@@ -11,14 +11,12 @@ import { doctor } from "./doctor.js";
 import { CliError } from "./errors.js";
 import { cancelJob, getJob, listJobs, waitForJob } from "./jobs.js";
 import { exportWorkflow, simulate } from "./simulate.js";
-import { lockSkills } from "./skills.js";
 
 const help = `Usage: autoworker <command> [options]
 
   config validate [--revision <ref>]
   config diff [--revision <ref>] [--base-revision <ref|none>]
   config apply --revision <sha> --expect-revision <sha|none>
-  skills lock [--update]
   workflow simulate --binding <id> --event <file> [--revision <ref>]
   workflow export --revision <sha> <workflow-id>
   jobs list [--before <id>]
@@ -41,7 +39,7 @@ async function main(args: string[]): Promise<void> {
           options: {
             output: { type: "string" }, config: { type: "string" }, "non-interactive": { type: "boolean" },
             help: { type: "boolean", short: "h" }, revision: { type: "string" }, "base-revision": { type: "string" },
-            "expect-revision": { type: "string" }, update: { type: "boolean" }, binding: { type: "string" },
+            "expect-revision": { type: "string" }, binding: { type: "string" },
             event: { type: "string" }, before: { type: "string" }, timeout: { type: "string" },
           },
         });
@@ -91,10 +89,6 @@ async function main(args: string[]): Promise<void> {
       case "config apply":
         check(0, "revision", "expect-revision");
         data = await apply(repo, required(values.revision, "--revision"), required(values["expect-revision"], "--expect-revision"));
-        break;
-      case "skills lock":
-        check(0, "update");
-        data = await lockSkills(repo.directory, values.update ?? false);
         break;
       case "workflow simulate":
         check(0, "binding", "event", "revision");

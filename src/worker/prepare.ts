@@ -1,5 +1,4 @@
 import type { ResolvedBinding, ResolvedConfig } from "../config/resolve.js";
-import type { ConfigSnapshot } from "../config/revisions.js";
 import type { PublicationIntent } from "../db/publication.js";
 import { inAttempt, recordStep } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore } from "../db/store.js";
@@ -7,7 +6,6 @@ import type { ProviderRegistry } from "../providers/registry.js";
 import { runAgent } from "../runner/acp-stdio.js";
 import { RunnerError } from "../runner/process.js";
 import type { Worktrees } from "../runner/worktree.js";
-import { prepareProfileSkills } from "../skills/lock.js";
 import { runCheck } from "./check.js";
 import { commentTarget, itemRef, JobBlocked, replyMarker, taskPrompt } from "./context.js";
 import { selectBranch } from "./branch.js";
@@ -24,7 +22,6 @@ export interface PrepareRunInput {
   job: JobRecord;
   attempt: AttemptRef;
   binding: ResolvedBinding;
-  snapshot: ConfigSnapshot;
   resolved: ResolvedConfig;
   store: RuntimeStore;
   providers: ProviderRegistry;
@@ -44,7 +41,7 @@ function feedbackReply(output: string, candidateSha: string | null): string {
 
 /** Prepare local artifacts and return a single decision; publication remains the caller's responsibility. */
 export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
-  const { job, attempt, binding, snapshot, resolved, store, providers, worktrees, control } = input;
+  const { job, attempt, binding, resolved, store, providers, worktrees, control } = input;
   const repository = { source: binding.repository };
   const coding = job.action === "implement" || job.action === "follow_up";
   const effect = coding ? "repository" : "reply";
@@ -102,7 +99,6 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
           throw new JobBlocked("REMOTE_BRANCH_CHANGED");
         }
       }
-      const skills = await prepareProfileSkills(snapshot, binding.profile.id);
       const modelApiKey = await input.readModelKey(binding.profile.model.split("/")[0]);
       const worktree = await worktrees.prepareWorktree(repository, base.sha, job.id);
       await control.recordRunnerStarting(attempt);
@@ -112,7 +108,7 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
       const result = await runAgent({
         worktree, runner: resolved.main.runner, model: binding.profile.model, modelApiKey,
         mode: coding ? "code" : "answer", instructions: binding.profile.instructions,
-        task: taskPrompt(job, context), skills, deadlineSeconds: resolved.limits.codingDeadlineSeconds,
+        task: taskPrompt(job, context), deadlineSeconds: resolved.limits.codingDeadlineSeconds,
       }, monitor.signal);
       monitor.signal.throwIfAborted();
       if (result.stopReason !== "end_turn") throw new RunnerError(`ACP_${result.stopReason.toUpperCase()}`);

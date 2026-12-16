@@ -99,7 +99,6 @@ services:
       PGUSER: autoworker_worker
       AUTOWORKER_PG_PASSWORD_FILE: /run/secrets/autoworker-worker-db
       AUTOWORKER_CONFIG_DIR: /config
-      AUTOWORKER_SKILL_STORE: /skill-store
       AUTOWORKER_GITLAB_TRUST_FILE: /run/autoworker-trust/gitlab.json
       AUTOWORKER_GITLAB_SECRETS: /run/autoworker-gitlab
       AUTOWORKER_MODEL_SECRETS: /run/autoworker-models
@@ -110,7 +109,6 @@ services:
     volumes:
       - autoworker-runtime:/var/lib/autoworker
       - ${HOME}/.local/share/autoworker/config.git:/config:ro,z
-      - ${HOME}/.local/share/autoworker/skill-store:/skill-store:rw,z
       - ${HOME}/.local/share/autoworker/trust:/run/autoworker-trust:ro,z
       - ${HOME}/.local/share/autoworker/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z
       - ${HOME}/.local/share/autoworker/secrets/models:/run/autoworker-models:ro,z

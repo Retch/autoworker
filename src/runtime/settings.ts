@@ -6,7 +6,7 @@ import { ConfigRepository } from "../config/revisions.js";
 import type { ReadSecret } from "../providers/contracts.js";
 
 export function configRepository(directory = process.env.AUTOWORKER_CONFIG_DIR ?? process.cwd()): ConfigRepository {
-  return new ConfigRepository(directory, process.env.AUTOWORKER_SKILL_STORE);
+  return new ConfigRepository(directory);
 }
 
 export async function loadTrust(): Promise<GitLabTokenTrust> {

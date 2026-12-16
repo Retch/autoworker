@@ -1,6 +1,6 @@
 import type { FileHandle } from "node:fs/promises";
 import { resolveConfig, type ResolvedBinding, type ResolvedConfig } from "../config/resolve.js";
-import type { ConfigRepository, ConfigSnapshot } from "../config/revisions.js";
+import type { ConfigRepository } from "../config/revisions.js";
 import {
   finishJob, inAttempt,
   insertPublication, PendingBotBranchConflict, readPublication, type PublicationRecord,
@@ -22,7 +22,6 @@ interface RunInput {
   readonly job: JobRecord;
   readonly attempt: AttemptRef;
   readonly binding: ResolvedBinding;
-  readonly snapshot: ConfigSnapshot;
   readonly resolved: ResolvedConfig;
   readonly publication: PublicationRecord | null;
   readonly allowRetry: boolean;
@@ -125,12 +124,11 @@ export class RunWorker {
     if (job.state === "cancel_requested" && !initial.publication) {
       return this.finish(attempt, "cancelled", "RUN_CANCELLED");
     }
-    const snapshot = await config.loadConfig(job.configRevision);
-    const resolved = resolveConfig(snapshot);
+    const resolved = resolveConfig(await config.loadConfig(job.configRevision));
     const binding = resolved.bindings.get(job.bindingId);
     if (!binding) return this.finish(attempt, "needs_attention", "BINDING_CHANGED");
     const input: RunInput = {
-      job, attempt, binding, snapshot, resolved, publication: initial.publication, allowRetry,
+      job, attempt, binding, resolved, publication: initial.publication, allowRetry,
     };
     let outcome: JobOutcome | undefined;
     try {
@@ -172,7 +170,7 @@ export class RunWorker {
   }
 
   private async runOwned(input: RunInput): Promise<JobOutcome> {
-    const { job, attempt, binding, snapshot, resolved, publication, allowRetry } = input;
+    const { job, attempt, binding, resolved, publication, allowRetry } = input;
     const { store } = this.deps;
     const repository = { source: binding.repository };
     if (publication) return this.publisher.resumePublication(job.id, attempt, allowRetry);
@@ -185,7 +183,7 @@ export class RunWorker {
     assertRunnerAvailable();
     await this.worktrees.removeJob(repository, job.id);
     const preparation = await prepareRun({
-      job, attempt, binding, snapshot, resolved, store, providers: this.deps.providers,
+      job, attempt, binding, resolved, store, providers: this.deps.providers,
       worktrees: this.worktrees, control: this.control, readModelKey: this.deps.readModelKey,
     });
     if (preparation.kind === "finish") {
