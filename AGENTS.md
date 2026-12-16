@@ -6,6 +6,17 @@ Use English for all project artifacts, including documentation, agent instructio
 
 Store approved implementation plans in `docs/plans/` using `YYYY-MM-DD-<topic>.md`. Keep plans under version control.
 
+## Preserve the provider abstraction
+
+GitLab is the only production provider in V1. Preserve the provider abstraction
+during refactoring so GitHub and Azure DevOps Services can be added as adapters
+in [V2](docs/plans/2026-12-10-autoworker-v2-draft.md).
+
+Use `ProviderRegistry` and the shared `WorkItemProvider`, `ReviewProvider`, and
+`RepositoryProvider` contracts in workflows and workers. Keep provider-specific
+API calls and payload handling inside adapters. Update the fake provider
+alongside any contract changes.
+
 ## Keep documentation current
 
 - For every change, update affected documentation in the same change.
