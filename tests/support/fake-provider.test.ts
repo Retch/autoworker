@@ -43,6 +43,23 @@ describe("test fake provider", () => {
     expect(provider.discussionReads).toMatchObject([{ kind: "load", ref: { noteId: 81 } }]);
   });
 
+  it("finds the same source branch even when its review targets another branch", async () => {
+    const provider = new FakeProvider();
+    const review = botReview({ targetBranch: "release" });
+    provider.setReview(review);
+    await expect(provider.findOpenReviewByBranch(source, review.sourceBranch)).resolves.toEqual(review);
+  });
+
+  it("ignores an identically named branch from a fork", async () => {
+    const provider = new FakeProvider();
+    const fork = botReview({ sourceProjectId: source.projectId + 1 });
+    provider.setReview(fork);
+    await expect(provider.findOpenReviewByBranch(source, fork.sourceBranch)).resolves.toBeNull();
+    const local = botReview({ ref: { ...reviewRef, iid: reviewRef.iid + 1 } });
+    provider.setReview(local);
+    await expect(provider.findOpenReviewByBranch(source, local.sourceBranch)).resolves.toEqual(local);
+  });
+
   it("supports success, proven rejection, unknown failure, and lost response after draft creation", async () => {
     const provider = new FakeProvider();
     const draft = { sourceBranch: "autoworker/project/11", targetBranch: "main", title: "Work", description: "Draft" };

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RuntimeTransaction } from "../../src/db/store.js";
-import { RUN_QUEUE, RuntimeQueue, runOutcomeToQueueResult } from "../../src/queue/pg-boss.js";
+import { RUN_QUEUE, RuntimeQueue } from "../../src/queue/pg-boss.js";
 import { job } from "../support/fixtures.js";
 
 type CapturedHandler = (jobs: unknown[]) => Promise<unknown>;
@@ -41,9 +41,32 @@ describe("runtime queue consumer fences", () => {
     ["failed", "deadletter"],
     ["needs_attention", "deadletter"],
     ["retry", "failed"],
-    [undefined, "completed"],
-  ] as const)("maps application outcome %s to pg-boss status %s", (outcome, status) => {
-    expect(runOutcomeToQueueResult("run-id", outcome)).toEqual({ id: "run-id", status });
+  ] as const)("maps a claimed run's %s outcome to pg-boss status %s", async (outcome, status) => {
+    const queued = runtimeQueueWithCapturedHandler();
+    const waiting = job();
+    const delivery = queueJob(waiting.id);
+    const attemptId = "00000000-0000-4000-8000-000000000022";
+    const tx = {
+      executeSql: vi.fn(async () => ({ rows: [{ started: delivery.startedOn.toISOString() }] })),
+    } as unknown as RuntimeTransaction;
+    const session = {
+      signal: new AbortController().signal,
+      transaction: async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) => action(tx),
+    };
+    const store = {
+      getJob: vi.fn(async () => waiting),
+      claimRun: vi.fn(async () => attemptId),
+      withRunLease: vi.fn(async (_id: string, run: (lease: typeof session) => Promise<unknown>) =>
+        ({ acquired: true, value: await run(session) })),
+    };
+    const handler = vi.fn(async () => outcome);
+    await queued.queue.registerRunConsumer(store as never, handler);
+    await expect(queued.invoke(delivery)).resolves.toEqual([{ id: waiting.id, status }]);
+    expect(store.claimRun).toHaveBeenCalledWith(tx, waiting.id);
+    expect(handler).toHaveBeenCalledOnce();
+    expect(handler).toHaveBeenCalledWith(waiting.id, expect.objectContaining({
+      ownership: expect.objectContaining({ jobId: waiting.id, attemptId }),
+    }));
   });
 
   it("does not revive a terminal application job when its queue job is delivered again", async () => {

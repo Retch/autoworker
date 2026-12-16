@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig, repositoryKey } from "../../src/config/resolve.js";
-import type { ResolvedBinding } from "../../src/config/resolve.js";
 import { botBranch, type PublicationRecord } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import type { ReviewThread } from "../../src/providers/contracts.js";
@@ -9,10 +8,10 @@ import { RunWorker } from "../../src/worker/run.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { RunnerError } from "../../src/runner/process.js";
 import { runCheck } from "../../src/worker/check.js";
-import { commitChanges } from "../../src/worker/git.js";
+import { commitChanges, remoteHead } from "../../src/worker/git.js";
 import { prepareProfileSkills } from "../../src/skills/lock.js";
 import {
-  approvedIssue, binding, botReview, comment, job, revision, source, workflow,
+  approvedIssue, binding, botReview, comment, job, resolvedConfig, revision, source, workflow,
 } from "../support/fixtures.js";
 import { commentDigest } from "../../src/workflows/review.js";
 
@@ -35,7 +34,7 @@ vi.mock("../../src/runner/process.js", async importOriginal => {
 vi.mock("../../src/worker/check.js", () => ({ runCheck: vi.fn() }));
 vi.mock("../../src/worker/git.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/worker/git.js")>();
-  return { ...actual, commitChanges: vi.fn() };
+  return { ...actual, commitChanges: vi.fn(), remoteHead: vi.fn() };
 });
 vi.mock("../../src/skills/lock.js", () => ({ prepareProfileSkills: vi.fn() }));
 vi.mock("../../src/worker/context.js", async importOriginal => {
@@ -73,6 +72,7 @@ interface ScenarioOptions {
   changedSha?: string | null;
   review?: typeof botReviewRecord | null;
   linked?: boolean;
+  branchHead?: string | null;
   closedBeforeContext?: boolean;
   cancelDuringRunner?: boolean;
   abortDuringRunner?: boolean;
@@ -96,8 +96,9 @@ async function runScenario(options: ScenarioOptions) {
     state: options.initialState ?? "running",
     terminalAt: options.terminal ? new Date("2026-12-01T10:01:00Z") : null,
     attemptId: "00000000-0000-4000-8000-000000000002",
-    bindingId: "feedback",
-    approvalId: options.action === "follow_up" ? "00000000-0000-4000-8000-000000000013" : null,
+    bindingId: isReviewAction ? "feedback" : "implement",
+    approvalId: options.action === "follow_up" || options.action === "implement"
+      ? "00000000-0000-4000-8000-000000000013" : null,
     action: options.action,
     replyTemplate: options.replyTemplate ?? null,
     reviewIid: isReviewAction ? botReviewRecord.ref.iid : null,
@@ -106,7 +107,10 @@ async function runScenario(options: ScenarioOptions) {
     commentActorId: isReviewAction ? 17 : null,
     commentBodySha: isReviewAction ? commentDigest(originalNote.body) : null,
   });
-  const selectedBinding = binding({
+  const implementation = binding({
+    workflow: workflow({ action: { type: "implement", ...(options.check ? { check: options.check } : {}) } }),
+  });
+  const feedback = binding({
     binding: {
       id: "feedback",
       workflow: "feedback",
@@ -114,10 +118,13 @@ async function runScenario(options: ScenarioOptions) {
     },
     workflow: workflow({
       id: "feedback",
+      events: ["review.comment.created", "work_item.comment.created"],
+      filters: [],
       action: { type: "handle_feedback", ...(options.check ? { check: options.check } : {}) },
     }),
-  }) as ResolvedBinding;
-  const link = options.linked === false || !isReviewAction ? null : {
+  });
+  const selectedBinding = isReviewAction ? feedback : implementation;
+  const link = (options.linked ?? isReviewAction) ? {
     branch,
     workItemSourceId: source.id,
     workItemProjectKey: projectKey,
@@ -126,12 +133,13 @@ async function runScenario(options: ScenarioOptions) {
     implementationBindingId: "implement",
     targetBranch: "main",
     confirmedSha: sha,
-  };
+  } : null;
   const insertedIntent: unknown[][] = [];
   const sqlCalls: string[] = [];
   const tx = {
     executeSql: vi.fn(async (sql: string, values: unknown[] = []) => {
       sqlCalls.push(sql);
+      if (sql.includes('AS "observedAt"')) return { rows: [{ observedAt: new Date().toISOString() }] };
       if (sql.includes("FROM autoworker.publications WHERE job_id = $1")) {
         return { rows: options.publication ? [options.publication] : [] };
       }
@@ -154,7 +162,14 @@ async function runScenario(options: ScenarioOptions) {
     }),
   } as unknown as RuntimeTransaction;
   const transaction = async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) => action(tx);
-  const store = { getJob: vi.fn(async () => currentJob) };
+  const store = {
+    getJob: vi.fn(async () => currentJob),
+    getActiveRevision: vi.fn(async () => revision),
+    getApproval: vi.fn(async (id: string) => id === currentJob.approvalId ? {
+      bindingId: "implement", configRevision: revision, workItemSourceId: source.id,
+      workItemProjectKey: projectKey, workItemIid: currentJob.workItemIid, repositoryKey: projectKey,
+    } : null),
+  };
   const attemptController = new AbortController();
   const attempt = {
     jobId: currentJob.id,
@@ -165,6 +180,8 @@ async function runScenario(options: ScenarioOptions) {
     assertQueueClaim: vi.fn(async () => undefined),
   };
   const provider = {
+    loadWorkItem: vi.fn(async () => approvedIssue()),
+    repositoryAccess: vi.fn(async () => ({ defaultBranch: "main", credential: {} })),
     findOpenReviewByBranch: vi.fn(async () => options.review === undefined ? botReviewRecord : options.review),
     findOrReplyToThread: vi.fn(async () => options.alreadyAnswered
       ? { kind: "reply" as const, note: originalNote }
@@ -172,6 +189,7 @@ async function runScenario(options: ScenarioOptions) {
   };
   const worktree = { jobId: currentJob.id, path: "/worker/jobs/checkout", runtimePath: "/worker/jobs", baseSha: sha };
   const worktrees = {
+    repositoryDirectory: vi.fn(async () => "/worker/cache"),
     removeJob: vi.fn(async () => undefined),
     fetchBase: vi.fn(async () => ({ sha, defaultBranch: "main" })),
     prepareWorktree: vi.fn(async () => worktree),
@@ -187,11 +205,8 @@ async function runScenario(options: ScenarioOptions) {
     review: selectedReview,
     comment: isReviewAction ? { thread: originalThread, note: originalNote } : null,
   };
-  vi.mocked(resolveConfig).mockReturnValue({
-    bindings: new Map([[selectedBinding.binding.id, selectedBinding]]),
-    limits: { codingDeadlineSeconds: 60 },
-    main: { runner: { transport: "acp-stdio", command: "npx", args: [] } },
-  } as never);
+  vi.mocked(resolveConfig).mockReturnValue(resolvedConfig([implementation, feedback]));
+  vi.mocked(remoteHead).mockResolvedValue(options.branchHead === undefined ? sha : options.branchHead);
   vi.mocked(loadTaskContext).mockResolvedValue(loadedContext as never);
   if (options.closedBeforeContext) {
     vi.mocked(loadTaskContext).mockRejectedValueOnce(new JobBlocked("REVIEW_CHANGED_OR_CLOSED"));
@@ -233,7 +248,6 @@ async function runScenario(options: ScenarioOptions) {
   });
   Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
   Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });
-  vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue(undefined as never);
   const monitorStop = vi.fn(async () => undefined);
   vi.spyOn(worker.control, "monitor").mockReturnValue({
     signal: AbortSignal.any([attemptController.signal, monitorController.signal]),
@@ -304,6 +318,24 @@ describe("review worker orchestration", () => {
     expect(state.insertedIntent[0][9]).toMatch(/^reply:/u);
     expect(state.worktrees.stageReply).toHaveBeenCalledOnce();
     expect(publisherMock.resume).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["implement", candidateSha],
+    ["follow_up", null],
+  ] as const)("blocks %s before coding if only the MR ref still matches", async (action, branchHead) => {
+    const state = await runScenario({ action, linked: true, branchHead });
+    expect(state.result).toBe("needs_attention");
+    expect(state.currentJob.reasonCode).toBe("REMOTE_BRANCH_CHANGED");
+    expect(state.provider.loadWorkItem).toHaveBeenCalledOnce();
+    expect(state.worktrees.fetchBase).toHaveBeenCalledWith(
+      { source }, { reviewIid: botReviewRecord.ref.iid, expectedSha: sha },
+    );
+    expect(remoteHead).toHaveBeenCalledWith("/worker/cache", expect.anything(), branch);
+    expect(state.worktrees.prepareWorktree).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(state.insertedIntent).toHaveLength(0);
+    expect(publisherMock.resume).not.toHaveBeenCalled();
   });
 
   it("does not start a runner or publish when an open review has closed before context loading", async () => {

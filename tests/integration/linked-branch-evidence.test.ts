@@ -139,6 +139,20 @@ describeDatabase("PostgreSQL linked branch evidence", () => {
     expect(link).toMatchObject({ reviewIid: 91, confirmedSha: shaB });
   });
 
+  it("does not advance a recovered implementation push for a different binding", async () => {
+    const repositoryKey = `linked-owner-${randomUUID()}`;
+    await addLink(repositoryKey, shaA);
+    const push = await addPush(repositoryKey, shaA, shaB, "implement", null);
+    await database.pool.query(
+      "UPDATE autoworker.work_links SET implementation_binding_id = 'other' WHERE repository_key = $1",
+      [repositoryKey],
+    );
+    await expect(database.transaction(tx => recordEffect(tx, push.job, { kind: "push", sha: shaB })))
+      .rejects.toBeInstanceOf(WorkLinkConflict);
+    expect(await database.transaction(tx => findWorkLink(tx, repositoryKey, { branch })))
+      .toMatchObject({ implementationBindingId: "other", confirmedSha: shaA });
+  });
+
   it("keeps the confirmed B head when a stale A intent is observed", async () => {
     const repositoryKey = `linked-stale-${randomUUID()}`;
     await addLink(repositoryKey, shaB);

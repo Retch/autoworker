@@ -1,11 +1,11 @@
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import {
-  botBranch, findPendingBotBranch, hasUnresolvedBranchPublication, insertPublication,
-  PendingBotBranchConflict, recordEffect, recordPendingBotBranch, retirePendingBotBranch,
+  botBranch, findPendingBotBranch, findWorkLink, hasUnresolvedBranchPublication, insertPublication,
+  PendingBotBranchConflict, recordEffect, recordPendingBotBranch,
 } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeStore, RuntimeTransaction } from "../../src/db/store.js";
 import { Publisher } from "../../src/worker/publish.js";
@@ -42,7 +42,8 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     store = database.store;
   });
 
-  afterAll(async () => {
+  // An armed publication fences the entire repository, including unrelated test jobs.
+  afterEach(async () => {
     if (!database) return;
     await database.cleanup(async isolatedPool => {
       if (createdJobs.length) {
@@ -59,8 +60,10 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
         await isolatedPool.query("DELETE FROM autoworker.approval_generations WHERE id = ANY($1::uuid[])", [createdApprovals]);
       }
     });
-    await database.close();
+    createdJobs.length = createdApprovals.length = createdLinkBranches.length = 0;
   });
+
+  afterAll(async () => database?.close());
 
   async function createJob(options: {
     action?: "implement" | "follow_up";
@@ -111,7 +114,6 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       options.action ?? "implement", options.state ?? "running", options.terminal ?? false,
       options.attempt ?? false, attemptId,
     ]);
-    const { rows: [job] } = await pool.query("SELECT * FROM autoworker.jobs WHERE id = $1", [id]);
     return { id, attemptId, job: await store.getJob(id) };
   }
 
@@ -190,41 +192,48 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     `, [id, branch, shaA, dispatching]);
   }
 
-  it("reconciles an MR created before its response was lost without creating a duplicate", async () => {
-    const interrupted = await createJob({ state: "publishing", attempt: true, itemIid: 117 });
-    const branch = botBranch(interrupted.job!);
+  async function interruptedDraft(iid: number) {
+    const interrupted = await createJob({ state: "publishing", attempt: true, itemIid: iid });
+    const job = interrupted.job!;
+    const branch = botBranch(job);
     createdLinkBranches.push(branch);
-    const review = botReview(branch, 17);
+    const review = botReview(branch, iid);
     await pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha,
          dispatching, outcome)
       VALUES ($1, $2, 'main', $3, $3, 'draft', 'ambiguous')
-    `, [interrupted.id, branch, shaA]);
+    `, [job.id, branch, shaA]);
     const provider = {
       findOpenReviewByBranch: vi.fn(async () => review),
       createDraftReview: vi.fn(),
     };
     vi.mocked(resolveConfig).mockReturnValue({
-      bindings: new Map([["implement", implementationBinding(interrupted.job!.repositoryKey)]]),
+      bindings: new Map([["implement", implementationBinding(job.repositoryKey)]]),
     } as never);
-    const dependencies = {
+    const publisher = new Publisher({
       store,
       config: { loadConfig: vi.fn(async () => ({})) } as never,
       control: {} as never,
       providers: { get: () => provider } as never,
       worktrees: {} as never,
-    };
+    });
+    return { job, branch, review, provider, publisher };
+  }
 
-    await expect(new Publisher(dependencies).resumePublication(interrupted.id, attemptFor(interrupted.job!)))
-      .resolves.toBe("succeeded");
-    await expect(new Publisher(dependencies).resumePublication(interrupted.id, attemptFor(interrupted.job!)))
-      .resolves.toBe("succeeded");
+  it("reconciles an MR created before its response was lost without creating a duplicate", async () => {
+    const { job, branch, review, provider, publisher } = await interruptedDraft(125);
+    await store.transaction(tx => recordPendingBotBranch(tx, job, branch, "main", shaA, null));
+    await expect(publisher.resumePublication(job.id, attemptFor(job))).resolves.toBe("succeeded");
+    await expect(publisher.resumePublication(job.id, attemptFor(job))).resolves.toBe("succeeded");
+    expect(await store.transaction(tx => findWorkLink(tx, job.repositoryKey, { branch })))
+      .toMatchObject({ reviewIid: review.ref.iid, targetBranch: "main", confirmedSha: shaA });
+    expect(await store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch))).toBeNull();
 
     const { rows: [publication] } = await pool.query(`
       SELECT pushed_sha, review_iid, review_url, review_head_sha, dispatching, outcome
       FROM autoworker.publications WHERE job_id = $1
-    `, [interrupted.id]);
+    `, [job.id]);
     expect(publication).toEqual({
       pushed_sha: shaA,
       review_iid: String(review.ref.iid),
@@ -237,9 +246,45 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     expect(provider.createDraftReview).not.toHaveBeenCalled();
   });
 
-  it("registers migration 5 and exposes durable branch ownership independently of job retention", async () => {
+  it.each([
+    ["active", 126, "missing"],
+    ["settled", 127, "changed head"],
+    ["active", 128, "different binding"],
+    ["settled", 129, "different target"],
+  ] as const)("keeps %s draft recovery fenced for %i with %s ownership", async (mode, iid, conflict) => {
+    const { job, branch, publisher, provider } = await interruptedDraft(iid);
+    if (conflict !== "missing") {
+      const owner = conflict === "different binding" ? { ...job, bindingId: "other" } : job;
+      await store.transaction(tx => recordPendingBotBranch(tx, owner, branch,
+        conflict === "different target" ? "release" : "main", conflict === "changed head" ? shaB : shaA, null));
+    }
+    const readOwner = () => store.transaction(tx => findPendingBotBranch(tx, job.repositoryKey, branch));
+    const before = await readOwner();
+    if (mode === "active") {
+      await expect(publisher.resumePublication(job.id, attemptFor(job))).resolves.toBe("needs_attention");
+    } else {
+      await store.transaction(tx => publisher.reconcileSettled(tx, job));
+    }
+    expect(await store.getJob(job.id)).toMatchObject({
+      state: "needs_attention", reasonCode: "PENDING_BRANCH_OWNERSHIP_CONFLICT",
+    });
+    const { rows: [publication] } = await pool.query(`
+      SELECT dispatching, outcome, review_iid, review_head_sha, pushed_sha
+      FROM autoworker.publications WHERE job_id = $1
+    `, [job.id]);
+    expect(publication).toEqual({
+      dispatching: "draft", outcome: "conflict", review_iid: null, review_head_sha: null, pushed_sha: shaA,
+    });
+    expect(await store.transaction(tx => findWorkLink(tx, job.repositoryKey, { branch }))).toBeNull();
+    expect(await readOwner()).toEqual(before);
+    expect(provider.createDraftReview).not.toHaveBeenCalled();
+    const unrelated = await createJob({ state: "waiting" });
+    await expect(store.transaction(tx => store.claimRun(tx, unrelated.id))).resolves.toBeNull();
+  });
+
+  it("registers all runtime migrations and retains branch ownership independently of jobs", async () => {
     const { rows } = await pool.query("SELECT version FROM autoworker.schema_migrations ORDER BY version");
-    expect(rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5]);
+    expect(rows.map(row => row.version)).toEqual([1, 2, 3, 4, 5, 6]);
     const { rows: table } = await pool.query(`
       SELECT table_name FROM information_schema.tables
       WHERE table_schema = 'autoworker' AND table_name = 'pending_bot_branches'
@@ -253,8 +298,8 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
         (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
          implementation_binding_id, confirmed_approval_id, target_branch, confirmed_sha, confirmed_job_id)
       VALUES ('gitlab:https://gitlab.example.com:5', $1, 'gitlab',
-        'gitlab:https://gitlab.example.com:5', 100, 'implement', $2, 'main', $3, $4)
-    `, [branch, original.job!.approvalId, shaA, original.id]);
+        'gitlab:https://gitlab.example.com:5', $5, 'implement', $2, 'main', $3, $4)
+    `, [branch, original.job!.approvalId, shaA, original.id, original.job!.workItemIid]);
 
     await pool.query("DELETE FROM autoworker.jobs WHERE id = $1", [original.id]);
 
@@ -676,6 +721,8 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       "SELECT job_id FROM autoworker.publications WHERE job_id = $1", [fresh.id],
     );
     expect(publications).toHaveLength(0);
+    await pool.query("UPDATE autoworker.jobs SET not_before = clock_timestamp() WHERE id = $1", [fresh.id]);
+    await expect(store.transaction(tx => store.claimRun(tx, fresh.id))).resolves.toBeTruthy();
   });
 
   it("keeps an ambiguous publication fenced even if its dispatch marker was cleared", async () => {
@@ -934,7 +981,6 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     const secondJob = await store.getJob(second.id);
     if (!secondJob) throw new Error("Missing second test job.");
     await store.transaction(tx => recordPendingBotBranch(tx, secondJob, secondBranch, "main", shaA, null));
-    const conflicting = await createJob({ state: "publishing", attempt: true, itemIid: 106 });
     await pool.query(`
       INSERT INTO autoworker.work_links
         (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
@@ -942,21 +988,14 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       VALUES ('gitlab:https://gitlab.example.com:5', $1, 'gitlab',
         'gitlab:https://gitlab.example.com:5', 99, 99, 'implement')
     `, [secondBranch]);
-    await pool.query(`
-      INSERT INTO autoworker.publications
-        (job_id, bot_branch, target_branch, expected_branch_sha, pushed_sha, dispatching)
-      VALUES ($1, $2, 'main', $3, $3, 'draft')
-    `, [conflicting.id, secondBranch, shaA]);
-    const conflictingJob = await store.getJob(conflicting.id);
-    if (!conflictingJob) throw new Error("Missing conflicting test job.");
-    await store.transaction(tx => recordEffect(tx, conflictingJob, {
+    await store.transaction(tx => recordEffect(tx, secondJob, {
       kind: "draft", branch: secondBranch, iid: 11, url: "https://gitlab.example.com/project/-/merge_requests/11",
       headSha: shaA, expectedSha: shaA,
     }));
     expect(await store.transaction(tx => findPendingBotBranch(tx, secondJob.repositoryKey, secondBranch)))
       .toMatchObject({ confirmedSha: shaA });
     const { rows: [conflictSteps] } = await pool.query(
-      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [conflicting.id],
+      "SELECT completed_steps FROM autoworker.jobs WHERE id = $1", [second.id],
     );
     expect(conflictSteps.completed_steps).toContain("work_link_conflict");
 
@@ -990,10 +1029,10 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
     await pool.query(`
       INSERT INTO autoworker.work_links
         (repository_key, bot_branch, work_item_source_id, work_item_project_key, work_item_iid,
-         review_iid, review_url, implementation_binding_id)
+         review_iid, review_url, implementation_binding_id, target_branch, confirmed_sha)
       VALUES ($1, $2, 'gitlab', 'gitlab:https://gitlab.example.com:5', $3,
-        17, 'https://gitlab.example.com/project/-/merge_requests/17', 'implement')
-    `, [followUp.job!.repositoryKey, branch, followUp.job!.workItemIid]);
+        17, 'https://gitlab.example.com/project/-/merge_requests/17', 'implement', 'main', $4)
+    `, [followUp.job!.repositoryKey, branch, followUp.job!.workItemIid, shaB]);
     await pool.query(`
       INSERT INTO autoworker.publications
         (job_id, bot_branch, target_branch, expected_branch_sha, candidate_sha, pushed_sha, dispatching)

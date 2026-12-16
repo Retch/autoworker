@@ -393,14 +393,17 @@ object preserves the confirmed push and missing review evidence.
   explicitly before any continuation.
 - `PENDING_BRANCH_OWNERSHIP_CONFLICT` means stored ownership or an existing
   merge request does not match the repository, work item, implementation
-  binding, author, source branch, target, or exact head.
+  binding, author, source branch, target, or exact head. If draft recovery
+  cannot verify the pending owner, `dispatching: draft` stays set even with
+  `outcome: conflict`. Inspect the existing MR and the original push evidence
+  before resolving the repository fence; do not submit another draft.
 - `PENDING_BRANCH_PUBLICATION_UNRESOLVED` means an earlier publication is still
   unsettled, including an intent with no armed dispatch or an ambiguous write.
   Reconcile its authoritative remote effect before allowing any new job to
   adopt or write to that repository.
-- `REVIEW_ALREADY_EXISTS` means branch discovery found an open review on the
-  bot source branch, regardless of target or author, or returned a conflicting
-  branch result. The publication path records this reason for either case;
+- `REVIEW_ALREADY_EXISTS` means an unlinked push or new draft would reuse a
+  branch with one or more open local reviews, regardless of target or author.
+  A linked push instead requires the unique recorded bot review.
   `REVIEW_BRANCH_CONFLICT` is a provider-level error, not a separate persisted
   job reason.
 - `LINKED_BRANCH_UNVERIFIED` means a legacy linked review has no stored

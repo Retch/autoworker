@@ -12,7 +12,7 @@ import { runCheck } from "./check.js";
 import { commentTarget, JobBlocked, replyMarker, taskPrompt } from "./context.js";
 import { selectBranch } from "./branch.js";
 import type { RunControl } from "./control.js";
-import { commitChanges } from "./git.js";
+import { commitChanges, remoteHead } from "./git.js";
 import { verifyPendingBotBranch } from "./pending-branch.js";
 
 export type Preparation =
@@ -80,6 +80,14 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
           ? { sha: pending.baseSha, defaultBranch: pending.ownership.targetBranch }
           : await worktrees.fetchBase(repository);
       target ??= base.defaultBranch;
+      if (coding && branchSelection.kind === "linked") {
+        // The provider's review and MR ref may both lag behind a human push.
+        const { credential } = await providers.get(binding.repository.provider).repositoryAccess(binding.repository);
+        const cache = await worktrees.repositoryDirectory(repository);
+        if (await remoteHead(cache, credential, branch) !== branchSelection.link.confirmedSha) {
+          throw new JobBlocked("REMOTE_BRANCH_CHANGED");
+        }
+      }
       const skills = await prepareProfileSkills(snapshot, binding.profile.id);
       const modelApiKey = await input.readModelKey(binding.profile.model.split("/")[0]);
       const worktree = await worktrees.prepareWorktree(repository, base.sha, job.id);

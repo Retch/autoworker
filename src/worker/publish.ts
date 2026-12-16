@@ -15,7 +15,7 @@ import { isBotReview } from "../workflows/review.js";
 import { commentTarget, JobBlocked, loadAuthorizedComment, reviewRef } from "./context.js";
 import { RunControl, WriteDenied } from "./control.js";
 import { pushCandidate, remoteHead } from "./git.js";
-import { assertConfirmedReview, findUniqueOpenBotReview } from "./branch.js";
+import { assertConfirmedReview, assertLinkedIdentity, findUniqueOpenBotReview } from "./branch.js";
 
 export type PublicationResult = JobOutcome;
 type FinalPublication = Exclude<PublicationRecord["outcome"], "intent">;
@@ -97,12 +97,8 @@ export class Publisher {
   ): Promise<void> {
     const link = await inAttempt(this.deps.store, attempt, tx =>
       findWorkLink(tx, job.repositoryKey, { branch }));
-    if (!link || link.branch !== branch || link.reviewIid !== reviewIid ||
-        link.workItemSourceId !== job.workItemSourceId ||
-        link.workItemProjectKey !== job.workItemProjectKey || link.workItemIid !== job.workItemIid ||
-        (job.action === "follow_up" && job.reviewIid !== reviewIid)) {
-      throw new JobBlocked("WORK_LINK_CONFLICT");
-    }
+    if (!link || link.reviewIid !== reviewIid) throw new JobBlocked("WORK_LINK_CONFLICT");
+    assertLinkedIdentity(job, binding, branch, link);
     if (!link.targetBranch || !link.confirmedSha) throw new JobBlocked("LINKED_BRANCH_UNVERIFIED");
     if (link.targetBranch !== target || link.confirmedSha !== expectedSha) {
       throw new JobBlocked("WORK_LINK_CONFLICT");

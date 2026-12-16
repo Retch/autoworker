@@ -770,6 +770,9 @@ describe("durable pending bot-branch ownership", () => {
         pendingRecord = null;
         return { rows: [{ repository_key: repositoryKey }] };
       }
+      if (sql.includes("FROM autoworker.pending_bot_branches")) {
+        return { rows: pendingRecord ? [{ ...pendingRecord, workItemIid: String(pendingRecord.workItemIid) }] : [] };
+      }
       if (sql.includes("completed_steps")) {
         const step = values[2] as string;
         if (!activeJob.completedSteps.includes(step)) activeJob.completedSteps.push(step);

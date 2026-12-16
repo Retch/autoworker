@@ -172,8 +172,13 @@ export class RunControl {
       void response?.catch(() => {});
       return { permit, response };
     };
+    const checkLocal = (tx: RuntimeTransaction, expectedRevision?: string) =>
+      this.checkLocal(tx, input, original, job, load, expectedRevision);
+    if (!job.approvalId && !remotePreflight) {
+      return input.transaction(async tx => dispatch(tx, (await checkLocal(tx)).permit));
+    }
     const initial = await input.transaction(async tx => {
-      const local = await this.checkLocal(tx, input, original, job, load);
+      const local = await checkLocal(tx);
       return {
         revision: local.revision,
         approval: local.approval,
@@ -201,9 +206,7 @@ export class RunControl {
     // negative live approval observation; the final local fence still runs.
     if (permitted) await remotePreflight?.();
     const checked = await input.transaction(async tx => {
-      const local = await this.checkLocal(
-        tx, input, original, job, load, remotePreflight ? initial.revision : undefined,
-      );
+      const local = await checkLocal(tx, remotePreflight ? initial.revision : undefined);
       if (!permitted && initial.approval) {
         await applyRevocation(tx, {
           scope: initial.approval.scope, approvalId: initial.approval.id,

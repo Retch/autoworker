@@ -34,7 +34,7 @@ const source = {
 const key = repositoryKey(source);
 const sha = "a".repeat(40);
 const candidateSha = "b".repeat(40);
-const branch = "autoworker/project/2";
+const branch = botBranch({ workItemProjectKey: key, workItemIid: 2 });
 const review: Review = {
   ref: { sourceId: source.id, projectId: 5, kind: "review", iid: 13 },
   state: "opened",
@@ -92,6 +92,14 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
   };
 }
 
+function implementationJob(overrides: Partial<JobRecord> = {}) {
+  return job({
+    action: "implement", bindingId: "implement", approvalId: "00000000-0000-4000-8000-000000000003",
+    reviewIid: null, commentSubject: null, noteId: null, commentActorId: null, commentBodySha: null,
+    ...overrides,
+  });
+}
+
 function publication(overrides: Partial<PublicationRecord> = {}): PublicationRecord {
   return {
     branch,
@@ -115,6 +123,8 @@ interface DatabaseState {
   publication: PublicationRecord;
   failJobSettlement: boolean;
   workLinkSha: string | null;
+  workLinkBinding: string;
+  pendingSha: string | null;
 }
 
 function database(initialJob: JobRecord, initialPublication: PublicationRecord) {
@@ -123,20 +133,22 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
     publication: initialPublication,
     failJobSettlement: false,
     workLinkSha: initialPublication.expectedSha,
+    workLinkBinding: "implement",
+    pendingSha: initialPublication.reviewIid === null ? initialPublication.pushedSha : null,
   };
   const executeSql = vi.fn(async (sql: string, values: unknown[] = []) => {
     if (sql.includes("FROM autoworker.publications WHERE job_id = $1")) {
       return { rows: [{ ...state.publication }] };
     }
     if (sql.includes("FROM autoworker.work_links")) {
-      return state.job.reviewIid === null || state.publication.reviewIid === null ? { rows: [] } : {
+      return state.publication.reviewIid === null ? { rows: [] } : {
         rows: [{
           branch: state.publication.branch,
           workItemSourceId: state.job.workItemSourceId,
           workItemProjectKey: state.job.workItemProjectKey,
           workItemIid: state.job.workItemIid,
           reviewIid: state.publication.reviewIid,
-          implementationBindingId: "implement",
+          implementationBindingId: state.workLinkBinding,
           targetBranch: state.publication.target,
           confirmedSha: state.workLinkSha,
         }],
@@ -157,7 +169,7 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
         state.publication.reviewHeadSha = values[6] as string | null;
       }
       if (values[1] === "reply") state.publication.replyNoteId = values[5] as number;
-      return { rows: [{ job_id: state.job.id }] };
+      return { rows: [{ job_id: state.job.id, ...state.publication }] };
     }
     if (sql.includes("SET dispatching = NULL") && sql.includes("RETURNING")) {
       const effect = values[1] as PublicationRecord["dispatching"];
@@ -178,7 +190,22 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
       return { rows: [{ review_iid: values[5] }] };
     }
     if (sql.includes("INSERT INTO autoworker.pending_bot_branches")) {
+      if (state.pendingSha) return { rows: [] };
+      state.pendingSha = values[8] as string;
       return { rows: [{ repository_key: key }] };
+    }
+    if (sql.includes("DELETE FROM autoworker.pending_bot_branches")) {
+      if (state.pendingSha !== values[2]) return { rows: [] };
+      state.pendingSha = null;
+      return { rows: [{ repository_key: key }] };
+    }
+    if (sql.includes("FROM autoworker.pending_bot_branches")) {
+      return { rows: state.pendingSha ? [{
+        repositoryKey: key, branch: state.publication.branch, workItemSourceId: source.id,
+        workItemProjectKey: key, workItemIid: String(state.job.workItemIid),
+        implementationBindingId: state.job.bindingId, targetBranch: state.publication.target,
+        confirmedSha: state.pendingSha, confirmedJobId: state.job.id, confirmedApprovalId: state.job.approvalId,
+      }] : [] };
     }
     if (sql.includes("SET state = $3")) {
       if (state.failJobSettlement) throw new Error("injected terminal job update failure");
@@ -187,18 +214,24 @@ function database(initialJob: JobRecord, initialPublication: PublicationRecord) 
       state.job.terminalAt = new Date();
       return { rows: [{ id: state.job.id }] };
     }
-    if (sql.includes("completed_steps")) return { rows: [{ id: state.job.id }] };
+    if (sql.includes("SET completed_steps")) {
+      const step = values[2] as string;
+      if (!state.job.completedSteps.includes(step)) state.job.completedSteps.push(step);
+      return { rows: [] };
+    }
     return { rows: [] };
   });
   const tx = { executeSql } as unknown as RuntimeTransaction;
   const withTransaction = async <T>(action: (transaction: RuntimeTransaction) => Promise<T>) => {
     const beforeJob = { ...state.job, completedSteps: [...state.job.completedSteps] };
     const beforePublication = { ...state.publication };
+    const beforePending = state.pendingSha;
     try {
       return await action(tx);
     } catch (error) {
       state.job = beforeJob;
       state.publication = beforePublication;
+      state.pendingSha = beforePending;
       throw error;
     }
   };
@@ -304,7 +337,14 @@ function makePublisher(options: {
     ...options.providerOptions,
   });
   const providers = { get: () => harness.provider };
-  vi.mocked(resolveConfig).mockReturnValue({ bindings: new Map([[binding.binding.id, binding]]) } as never);
+  const implementation: ResolvedBinding = {
+    ...binding,
+    binding: { ...binding.binding, id: "implement", workflow: "implement" },
+    workflow: { ...binding.workflow, id: "implement", action: { type: "implement" } },
+  };
+  vi.mocked(resolveConfig).mockReturnValue({
+    bindings: new Map([[binding.binding.id, binding], ["implement", implementation]]),
+  } as never);
   const worktrees = {
     readReply: vi.fn(async () => "A reply."),
     repositoryDirectory: vi.fn(async () => "/tmp/publication-rejection-test"),
@@ -327,6 +367,7 @@ function makePublisher(options: {
 describe("publication rejection settlement", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(remoteHead).mockReset().mockResolvedValue(sha);
   });
 
   async function reconcile(fixture: ReturnType<typeof makePublisher>, mode: "active" | "settled") {
@@ -493,15 +534,7 @@ describe("publication rejection settlement", () => {
   });
 
   it.each(["active", "settled"] as const)("%s recovery preserves an unknown armed push", async mode => {
-    const pushJob = job({
-      action: "implement",
-      approvalId: "00000000-0000-4000-8000-000000000003",
-      reviewIid: null,
-      commentSubject: null,
-      noteId: null,
-      commentActorId: null,
-      commentBodySha: null,
-    });
+    const pushJob = implementationJob({ completedSteps: [] });
     const fixture = makePublisher({
       initialJob: pushJob,
       initialPublication: publication({
@@ -531,6 +564,7 @@ describe("publication rejection settlement", () => {
 
   it.each(["active", "settled"] as const)("%s recovery records a lost draft response found by observation", async mode => {
     const fixture = makePublisher({
+      initialJob: implementationJob(),
       initialPublication: publication({
         candidateSha: sha,
         pushedSha: sha,
@@ -548,6 +582,8 @@ describe("publication rejection settlement", () => {
     expect(fixture.state.publication).toMatchObject({
       pushedSha: sha, reviewIid: review.ref.iid, dispatching: null, outcome: "confirmed",
     });
+    expect(fixture.state.job.completedSteps).toEqual(["pushed", "draft_created"]);
+    expect(fixture.state.pendingSha).toBeNull();
     expect(fixture.executeSql.mock.calls.filter(([sql]) =>
       typeof sql === "string" && sql.includes("pushed_sha = COALESCE"))).toHaveLength(1);
     expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
@@ -616,15 +652,7 @@ describe("publication rejection settlement", () => {
   });
 
   it.each(["active", "settled"] as const)("%s recovery settles a proven pre-push refusal as conflict", async mode => {
-    const pushJob = job({
-      action: "implement",
-      approvalId: "00000000-0000-4000-8000-000000000003",
-      reviewIid: null,
-      commentSubject: null,
-      noteId: null,
-      commentActorId: null,
-      commentBodySha: null,
-    });
+    const pushJob = implementationJob({ completedSteps: [] });
     const fixture = makePublisher({
       initialJob: pushJob,
       initialPublication: publication({
@@ -657,27 +685,9 @@ describe("publication rejection settlement", () => {
     { name: "lost response with the push observed remotely", outcome: "confirmed", observedSha: candidateSha, losesResponse: true },
     { name: "uncertain response with no observed push", outcome: "ambiguous", observedSha: null, losesResponse: true },
   ] as const)("reconciles a push: $name without replaying an uncertain write", async scenario => {
-    const pushBranch = botBranch(job({
-      action: "implement",
-      approvalId: "00000000-0000-4000-8000-000000000003",
-      workItemProjectKey: key,
-      workItemIid: 2,
-    }));
     const fixture = makePublisher({
-      initialJob: job({
-        action: "implement",
-        approvalId: "00000000-0000-4000-8000-000000000003",
-        reviewIid: null,
-        commentSubject: null,
-        noteId: null,
-        commentActorId: null,
-        commentBodySha: null,
-        completedSteps: [],
-        workItemProjectKey: key,
-        workItemIid: 2,
-      }),
+      initialJob: implementationJob({ completedSteps: [] }),
       initialPublication: publication({
-        branch: pushBranch,
         expectedSha: null,
         candidateSha,
         pushedSha: null,
@@ -688,7 +698,7 @@ describe("publication rejection settlement", () => {
       }),
       providerOptions: {
         writeEffect: "draft",
-        draftReview: { ...review, sourceBranch: pushBranch, headSha: candidateSha },
+        draftReview: { ...review, headSha: candidateSha },
       },
     });
     const beginPush = vi.fn(async () => {
@@ -725,6 +735,24 @@ describe("publication rejection settlement", () => {
       expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
       expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
     }
+  });
+
+  it("blocks a restarted implementation when the link belongs to another binding", async () => {
+    const begin = vi.fn(async () => undefined);
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _path, dispatch,
+    ) => dispatch(begin));
+    const fixture = makePublisher({
+      initialJob: implementationJob(),
+      initialPublication: publication({ candidateSha, pushedSha: null, replyMarker: null }),
+      providerOptions: { writeEffect: "draft", observedReview: review },
+    });
+    fixture.state.workLinkBinding = "other";
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+      .resolves.toBe("needs_attention");
+    expect(fixture.state.job.reasonCode).toBe("WORK_LINK_CONFLICT");
+    expect(begin).not.toHaveBeenCalled();
+    expect(fixture.state.publication.dispatching).toBeNull();
   });
 
   it("blocks a restarted stale linked intent without dispatching a push", async () => {
@@ -792,14 +820,8 @@ describe("publication rejection settlement", () => {
   });
 
   it("observes an already armed push before applying any new-write preflight", async () => {
-    const pushJob = job({
-      action: "implement",
-      approvalId: "00000000-0000-4000-8000-000000000003",
-      reviewIid: null,
-      commentSubject: null,
-      noteId: null,
-      commentActorId: null,
-      commentBodySha: null,
+    const pushJob = implementationJob({
+      completedSteps: [],
       state: "cancel_requested",
       reasonCode: "APPROVAL_LABEL_REMOVED",
     });
@@ -833,15 +855,7 @@ describe("publication rejection settlement", () => {
 
   it("settles a trusted pre-push rejection as a remote-head conflict without creating a draft", async () => {
     const fixture = makePublisher({
-      initialJob: job({
-        action: "implement",
-        reviewIid: null,
-        commentSubject: null,
-        noteId: null,
-        commentActorId: null,
-        commentBodySha: null,
-        completedSteps: [],
-      }),
+      initialJob: implementationJob({ completedSteps: [] }),
       initialPublication: publication({
         expectedSha: null,
         candidateSha,
@@ -858,13 +872,15 @@ describe("publication rejection settlement", () => {
       _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
     ) => dispatch(beginPush));
     vi.mocked(remoteHead).mockReset();
-    vi.mocked(remoteHead).mockResolvedValueOnce(sha).mockResolvedValue(sha);
+    vi.mocked(remoteHead).mockResolvedValueOnce(null);
     fixture.worktrees.pushRejectedBeforeUpdate.mockResolvedValue(true);
 
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 
     expect(fixture.state.job.reasonCode).toBe("REMOTE_BRANCH_CHANGED");
+    expect(beginPush).toHaveBeenCalledOnce();
+    expect(fixture.worktrees.pushRejectedBeforeUpdate).toHaveBeenCalledOnce();
     expect(fixture.state.publication).toMatchObject({ dispatching: null, outcome: "conflict", pushedSha: null });
     expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
   });
@@ -933,15 +949,7 @@ describe("publication rejection settlement", () => {
     const draft = effect === "draft";
     const submitted = vi.fn();
     const fixture = makePublisher({
-      initialJob: draft ? job({
-        action: "implement",
-        approvalId: "00000000-0000-4000-8000-000000000003",
-        reviewIid: null,
-        commentSubject: null,
-        noteId: null,
-        commentActorId: null,
-        commentBodySha: null,
-      }) : job(),
+      initialJob: draft ? implementationJob() : job(),
       initialPublication: publication(draft
         ? {
           candidateSha: sha,
@@ -1023,15 +1031,7 @@ describe("publication rejection settlement", () => {
     const draft = effect === "draft";
     const submitted = vi.fn();
     const fixture = makePublisher({
-      initialJob: draft ? job({
-        action: "implement",
-        approvalId: "00000000-0000-4000-8000-000000000003",
-        reviewIid: null,
-        commentSubject: null,
-        noteId: null,
-        commentActorId: null,
-        commentBodySha: null,
-      }) : job(),
+      initialJob: draft ? implementationJob() : job(),
       initialPublication: publication(draft
         ? { candidateSha: sha, pushedSha: sha, reviewIid: null, replyMarker: null }
         : { pushedSha: null, reviewIid: null, reviewUrl: null, replyMarker: "reply:ambiguous" }),
@@ -1060,6 +1060,7 @@ describe("publication rejection settlement", () => {
 
   it("reconciles an observed draft after a lost response without submitting a duplicate", async () => {
     const fixture = makePublisher({
+      initialJob: implementationJob(),
       initialPublication: publication({
         candidateSha: sha,
         pushedSha: sha,
@@ -1097,15 +1098,7 @@ describe("publication rejection settlement", () => {
         _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
       ) => dispatch(beginPush));
       const fixture = makePublisher({
-        initialJob: job({
-          action: "implement",
-          approvalId: "00000000-0000-4000-8000-000000000003",
-          reviewIid: null,
-          commentSubject: null,
-          noteId: null,
-          commentActorId: null,
-          commentBodySha: null,
-        }),
+        initialJob: implementationJob({ completedSteps: [] }),
         initialPublication: publication({
           target: "main",
           expectedSha: sha,
@@ -1218,17 +1211,9 @@ describe("publication rejection settlement", () => {
 
   it("does not settle a typed error that did not come from a submitted response", async () => {
     const fixture = makePublisher({
-      initialJob: job({
-        action: "implement",
-        approvalId: "00000000-0000-4000-8000-000000000003",
-        reviewIid: null,
-        commentSubject: null,
-        noteId: null,
-        commentActorId: null,
-        commentBodySha: null,
-      }),
+      initialJob: implementationJob(),
       initialPublication: publication({
-        candidateSha: "b".repeat(40),
+        candidateSha: sha,
         pushedSha: sha,
         reviewIid: null,
         replyMarker: null,
@@ -1244,6 +1229,8 @@ describe("publication rejection settlement", () => {
       .resolves.toBe("needs_attention");
 
     expect(fixture.state.job.reasonCode).toBe("PUBLICATION_RETRIES_EXHAUSTED");
+    expect(fixture.provider.createDraftReview).toHaveBeenCalledOnce();
+    expect(pushCandidate).not.toHaveBeenCalled();
     expect(fixture.state.publication).toMatchObject({ dispatching: null, outcome: "abandoned" });
     expect(fixture.guardedDispatch).not.toHaveBeenCalled();
   });
@@ -1257,6 +1244,10 @@ describe("publication rejection settlement", () => {
       },
     });
 
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt))
+      .resolves.toBe("retry");
+    expect(fixture.state.job.terminalAt).toBeNull();
+    expect(fixture.state.publication.dispatching).toBe("reply");
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 

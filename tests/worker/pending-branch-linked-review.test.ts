@@ -5,7 +5,7 @@ import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import type { SourceConfig } from "../../src/config/schema.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { assertRunnerAvailable } from "../../src/runner/process.js";
-import { commitChanges } from "../../src/worker/git.js";
+import { commitChanges, remoteHead } from "../../src/worker/git.js";
 import { loadTaskContext } from "../../src/worker/context.js";
 import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
 import { prepareProfileSkills } from "../../src/skills/lock.js";
@@ -18,7 +18,7 @@ vi.mock("../../src/runner/process.js", async importOriginal => {
 });
 vi.mock("../../src/worker/git.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/worker/git.js")>();
-  return { ...actual, commitChanges: vi.fn() };
+  return { ...actual, commitChanges: vi.fn(), remoteHead: vi.fn() };
 });
 vi.mock("../../src/worker/context.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/worker/context.js")>();
@@ -127,6 +127,7 @@ describe("linked review precedence over pending bot-branch adoption", () => {
     vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
     vi.mocked(runAgent).mockResolvedValue({ stopReason: "end_turn", output: "" } as never);
     vi.mocked(commitChanges).mockResolvedValue(null);
+    vi.mocked(remoteHead).mockResolvedValue(sha);
 
     const queries: string[] = [];
     const tx = {
@@ -150,12 +151,14 @@ describe("linked review precedence over pending bot-branch adoption", () => {
     };
     const worktree = { jobId: currentJob.id, path: "/job/checkout", runtimePath: "/job", baseSha: sha };
     const worktrees = {
+      repositoryDirectory: vi.fn(async () => "/cache"),
       removeJob: vi.fn(async () => undefined),
       fetchBase: vi.fn(async () => ({ sha, defaultBranch: "main" })),
       prepareWorktree: vi.fn(async () => worktree),
       finishEditing: vi.fn(async () => undefined),
     };
     const provider = {
+      repositoryAccess: vi.fn(async () => ({ defaultBranch: "main", credential: {} })),
       findOpenReviewByBranch: vi.fn(async () => review),
     };
     const worker = new RunWorker({
@@ -179,6 +182,7 @@ describe("linked review precedence over pending bot-branch adoption", () => {
 
     expect(queries.some(sql => sql.includes("pending_bot_branches"))).toBe(false);
     expect(verifyPendingBotBranch).not.toHaveBeenCalled();
+    expect(remoteHead).toHaveBeenCalledWith("/cache", expect.anything(), branch);
     expect(worktrees.fetchBase).toHaveBeenCalledWith(
       { source }, { reviewIid: review.ref.iid, expectedSha: sha },
     );

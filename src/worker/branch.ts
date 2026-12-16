@@ -5,20 +5,10 @@ import { ReviewBranchConflict, type Review } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { isBotReview } from "../workflows/review.js";
 import type { Worktrees } from "../runner/worktree.js";
-import { JobBlocked, loadTaskContext, type TaskContext } from "./context.js";
+import { assertConfirmedReview, JobBlocked, loadTaskContext, type TaskContext } from "./context.js";
 import { verifyPendingBotBranch, type VerifiedPendingBotBranch } from "./pending-branch.js";
 
-type ConfirmedBranchEvidence = Pick<WorkLink, "targetBranch" | "confirmedSha">;
-
-/** Match a live review against evidence confirmed and persisted by Autoworker. */
-export function assertConfirmedReview(owner: ConfirmedBranchEvidence, review: Review): void {
-  if (!owner.targetBranch || owner.targetBranch.trim() !== owner.targetBranch ||
-      !owner.confirmedSha || !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(owner.confirmedSha)) {
-    throw new JobBlocked("LINKED_BRANCH_UNVERIFIED");
-  }
-  if (review.targetBranch !== owner.targetBranch) throw new JobBlocked("WORK_LINK_CONFLICT");
-  if (review.headSha !== owner.confirmedSha) throw new JobBlocked("REMOTE_BRANCH_CHANGED");
-}
+export { assertConfirmedReview };
 
 export type BranchSelection =
   | { branch: string; context: TaskContext; kind: "fresh" }
@@ -34,7 +24,7 @@ export interface SelectBranchInput {
   worktrees: Worktrees;
 }
 
-function assertLinkedIdentity(job: JobRecord, binding: ResolvedBinding, branch: string, link: WorkLink): void {
+export function assertLinkedIdentity(job: JobRecord, binding: ResolvedBinding, branch: string, link: WorkLink): void {
   if (binding.repositoryKey !== job.repositoryKey || binding.repository.id !== job.repositorySourceId ||
       binding.workItems.id !== job.workItemSourceId || link.branch !== branch ||
       link.workItemSourceId !== job.workItemSourceId || link.workItemProjectKey !== job.workItemProjectKey ||

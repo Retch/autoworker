@@ -59,11 +59,11 @@ pinned package are pending runtime verification.
   authorization and, for approval-dependent writes, a positive live
   observation. Recheck cancellation and the compatible active revision after
   preflight.
-- Approval-dependent and independent writes converge on one final transaction.
-  It reruns `checkLocal`, including the expected revision when preflight was
-  used; a negative live observation is applied to its original generation in
-  that transaction and committed before `APPROVAL_REVOKED` is raised. Then
-  reassert the pg-boss claim and abort signal and invoke the prepared callback
+- Independent admission without preflight uses the initial locked local check.
+  After a live read or preflight, rerun `checkLocal` in a final transaction,
+  including the expected revision for preflight. Apply a negative observation
+  only to its original generation and commit before raising `APPROVAL_REVOKED`.
+  For an allowed write, reassert the pg-boss claim and abort signal and invoke the prepared callback
   immediately. The callback starts `fetch` or spawns Git synchronously. Do not
   await its response promise inside the final transaction: the queue and
   application row locks release before waiting for the remote response, while
@@ -239,12 +239,12 @@ and missing later effect. Cancellation does not create the draft.
 
 Before a new push or draft creation, the worker scans every page of open merge
 requests for the exact source branch in the configured target project. The
-lookup deliberately does not filter by target branch or author: any matching
-review means the bot branch is already in use and blocks a new write with
-`REVIEW_ALREADY_EXISTS`. If multiple distinct local reviews match, discovery
-returns the provider-level `REVIEW_BRANCH_CONFLICT`; the publication path
-records `REVIEW_ALREADY_EXISTS` for that conflict. Fork-originating and
-unrelated-project reviews are ignored.
+lookup deliberately does not filter by target branch or author. Fork-originating
+and unrelated-project reviews are ignored. Any local match blocks an unlinked
+push or new draft with `REVIEW_ALREADY_EXISTS`. Linked work instead requires
+exactly the recorded open bot MR. Multiple distinct local matches raise
+`REVIEW_BRANCH_CONFLICT` in the adapter: the unlinked write preflight reports
+`REVIEW_ALREADY_EXISTS`, while linked verification reports `WORK_LINK_CONFLICT`.
 
 An unlinked pending branch can adopt a review only when branch discovery is
 unique and the review author, target branch, project, branch, open state, and
@@ -270,8 +270,8 @@ never interpreted as an empty result.
   owners or unexpected old SHAs are not overwritten; the submitted publication
   remains fenced for operator reconciliation.
 - Only a newly claimed implementation job can adopt an unlinked pending
-  branch. The current binding, work-item identity, target repository, and
-  approval generation must match the recorded owner. Its approval must be
+  branch. The current binding, work-item identity and target repository
+  must match the recorded owner. Its approval must be
   independent of the generation recorded with the previous push; normal queue
   delay, live-label checks, current binding checks, and queue-claim checks still
   apply. A cancelled job is terminal and is never resumed as the adopter.
@@ -288,9 +288,12 @@ never interpreted as an empty result.
   parent. Publication uses the existing ordinary non-forced push and exact
   old-OID hook. A no-change adoption still runs the current configured check
   against the confirmed commit; a failed check prevents draft creation. A
-  successful draft is linked only when its head equals the recorded push. The
-  work link and matching-SHA ownership retirement commit together. Head or
-  work-link conflicts keep the pending owner for reconciliation.
+  successful draft is linked only when its head equals the recorded push.
+  Direct confirmation and recovery both lock and verify the pending owner
+  before creating a link or clearing `dispatching`. If that owner is missing
+  or differs in identity, target or SHA, the job needs attention and the
+  `draft` marker continues to block the repository. On success the work link,
+  ownership retirement and publication evidence commit together.
 - An unsettled publication intent blocks adoption even if its dispatch marker
   is clear: the original attempt may still need reconciliation. Ambiguous
   outcomes and armed dispatches also fence adoption.
@@ -327,10 +330,12 @@ the link is retained when feedback jobs publish.
 Fresh, pending, and linked jobs use one branch-selection path before loading
 their work-item and review context. The durable link is checked first; a bad
 link never falls back to fresh or pending ownership. Before linked coding, the
-worker verifies the stored target/head against the unique open bot review and
-the remote branch. Immediately before a linked push, it reloads the durable
-link and live review identity and verifies the remote branch still has the
-expected previous SHA.
+worker checks the unique open bot review against the stored target and SHA,
+fetches the MR ref, then checks `refs/heads/<bot-branch>` separately. A stale
+MR ref cannot authorize coding on a changed or deleted branch. Immediately
+before a linked push it reloads the durable link, verifies the implementation
+binding (via the approval for follow-ups), and rechecks the review and remote
+branch against the expected previous SHA.
 
 `LINKED_BRANCH_UNVERIFIED` means the legacy link has no confirmed target/head;
 `WORK_LINK_CONFLICT` means the durable identity or expected previous head did

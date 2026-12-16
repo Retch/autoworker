@@ -12,6 +12,7 @@ flowchart LR
     EVT -->|"read-only approval and comment lookup"| API["GitLab provider boundary<br/>REST + Git HTTPS"]
     API -->|"current provider state"| EVT
     DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
+    W -->|"before linked coding: verify MR and source branch against stored head"| API
     W -->|"ACP stdio; no PAT or database secrets"| ACP["OpenCode ACP child"]
     ACP -->|"worktree result"| W
     W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
@@ -24,7 +25,7 @@ flowchart LR
     W -->|"startup / periodic settled recovery"| REC["Worker reconciliation"]
     REC -->|"read-only observation of an armed effect"| API
     API -->|"observed effect or unavailable / unknown"| REC
-    REC -->|"record evidence; keep uncertainty fenced"| DB
+    REC -->|"verify ownership and record evidence atomically; retain unresolved markers"| DB
 ```
 
 The implemented path authenticates GitLab webhooks, records deliveries and event
@@ -59,8 +60,8 @@ reconciled. Approval withdrawal revokes that approval generation, while an
 incompatible binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.
-Every write also checks the live approval and local fences immediately before
-dispatch; a zero-second delay skips waiting, not authorization. A submitted
+Every write checks local authorization. Approval-dependent writes also require
+a live approval check; a zero-second delay skips waiting, not authorization. A submitted
 request may still reach GitLab after cancellation, so confirmed effects are
 recorded and uncertain responses remain fenced for reconciliation.
 
@@ -70,15 +71,16 @@ may continue from that branch after verifying its ownership and exact remote
 head. Autoworker never automatically overwrites an unexpected branch state.
 Before a new push or draft, the worker checks every open review on the exact bot
 source branch in the configured project, regardless of target branch or author.
-Any match—or multiple distinct matches—blocks publication rather than being
-treated as an unused branch.
+Any match blocks a push that expects an unused branch or the creation of a new
+draft. A pending branch may adopt one verified bot MR. A linked push requires
+exactly the recorded MR, with the expected owner, target and head.
 Linked reviews also retain the confirmed target branch and head SHA independently
 of job history. Each observed linked push advances that evidence only from the
 exact previously confirmed SHA. Legacy links without stored evidence stay
 unverified; the worker never fills their identity from today's remote branch.
-Fresh, pending, and linked work share one branch-selection path before context
-is loaded. A changed linked head blocks repository writes; reply-only work does
-not advance the stored branch evidence.
+Before linked coding, both the fetched MR ref and the live source branch must
+match the stored SHA. The worker rechecks the link and remote state before
+pushing. Reply-only work does not advance the stored branch evidence.
 
 **Label routing.** A label membership filter describes required current state.
 It does not make unrelated label changes implementation triggers. For example,
@@ -387,7 +389,9 @@ observation did not prove the armed effect. These distinct outcomes retain
 their evidence and are never replayed automatically.
 
 A `needs_attention` job with an unresolved dispatch retains its publication
-record and blocks other runs for the same repository. See
+record and blocks other runs for the same repository. If a recovered draft
+lacks a matching pending owner, the worker keeps the dispatch marker and
+does not create a work link. See
 [worker boundaries](docs/operations/worker-boundaries.md) for what to inspect
 before resolving one. A proven GitLab write rejection is settled against only
 the matching in-flight effect, so it no longer fences unrelated jobs; a job

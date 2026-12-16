@@ -10,6 +10,19 @@ export class JobBlocked extends Error {
   constructor(readonly code: string) { super(code); }
 }
 
+/** Compare an identified bot review with the target and head confirmed by the worker. */
+export function assertConfirmedReview(
+  owner: Pick<WorkLink, "targetBranch" | "confirmedSha">, review: Review, kind: "linked" | "pending" = "linked",
+): void {
+  const conflict = kind === "pending" ? "PENDING_BRANCH_OWNERSHIP_CONFLICT" : undefined;
+  if (!owner.targetBranch || owner.targetBranch.trim() !== owner.targetBranch ||
+      !owner.confirmedSha || !/^([0-9a-f]{40}|[0-9a-f]{64})$/u.test(owner.confirmedSha)) {
+    throw new JobBlocked(conflict ?? "LINKED_BRANCH_UNVERIFIED");
+  }
+  if (review.targetBranch !== owner.targetBranch) throw new JobBlocked(conflict ?? "WORK_LINK_CONFLICT");
+  if (review.headSha !== owner.confirmedSha) throw new JobBlocked(conflict ?? "REMOTE_BRANCH_CHANGED");
+}
+
 export function itemRef(binding: ResolvedBinding, iid: number): WorkItemRef {
   return { kind: "work_item", sourceId: binding.workItems.id, projectId: binding.workItems.projectId, iid };
 }

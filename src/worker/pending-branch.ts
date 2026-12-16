@@ -4,7 +4,7 @@ import type { ResolvedBinding } from "../config/resolve.js";
 import { ReviewBranchConflict, type Review } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { isBotReview } from "../workflows/review.js";
-import { JobBlocked } from "./context.js";
+import { assertConfirmedReview, JobBlocked } from "./context.js";
 import { remoteHead } from "./git.js";
 import type { Worktrees } from "../runner/worktree.js";
 
@@ -54,9 +54,11 @@ export async function verifyPendingBotBranch(input: {
     if (error instanceof ReviewBranchConflict) throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
     throw error;
   }
-  if (review && (!isBotReview(binding, review, pending.branch) || review.state !== "opened" ||
-      review.targetBranch !== pending.targetBranch || review.headSha !== pending.confirmedSha)) {
-    throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+  if (review) {
+    if (!isBotReview(binding, review, pending.branch) || review.state !== "opened") {
+      throw new JobBlocked("PENDING_BRANCH_OWNERSHIP_CONFLICT");
+    }
+    assertConfirmedReview(pending, review, "pending");
   }
 
   let base: Awaited<ReturnType<Worktrees["fetchBase"]>>;

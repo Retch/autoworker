@@ -4,14 +4,15 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { ConfigRepository, type ConfigSnapshot } from "../../src/config/revisions.js";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
 import { FakeProvider } from "../support/fake-provider.js";
-import { approvedIssue, normalizedEvent, revision, source } from "../support/fixtures.js";
+import { approvedIssue, issue, normalizedEvent, revision, source } from "../support/fixtures.js";
+import { cancelJob } from "../../src/cli/jobs.js";
 import { createEventHandler } from "../../src/workflows/events.js";
 import { repositoryKey, resolveConfig } from "../../src/config/resolve.js";
 import { RunControl } from "../../src/worker/control.js";
 import type { AttemptRef } from "../../src/db/store.js";
 import { requestJobCancellation } from "../../src/db/cancellation.js";
 import {
-  approvalScope, grantApproval, revokeFromAuthenticatedEvent, revokeOnRevisionChange,
+  approvalScope, grantApproval, lockApprovalItem, revokeFromAuthenticatedEvent, revokeOnRevisionChange,
 } from "../../src/workflows/approval.js";
 import { RuntimeQueue } from "../../src/queue/pg-boss.js";
 
@@ -85,11 +86,13 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
               "DELETE FROM autoworker.binding_invalidations WHERE binding_id = ANY($1::text[])", [bindingIds],
             );
             const { rows: [remaining] } = await pool.query<{
+              jobs: string;
               generations: string;
               withdrawals: string;
               invalidations: string;
             }>(`
               SELECT
+                (SELECT count(*)::text FROM autoworker.jobs WHERE binding_id = ANY($1::text[])) AS jobs,
                 (SELECT count(*)::text FROM autoworker.approval_generations
                  WHERE binding_id = ANY($1::text[])) AS generations,
                 (SELECT count(*)::text FROM autoworker.approval_withdrawals
@@ -97,7 +100,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
                 (SELECT count(*)::text FROM autoworker.binding_invalidations
                  WHERE binding_id = ANY($1::text[])) AS invalidations
             `, [bindingIds]);
-            expect(remaining).toEqual({ generations: "0", withdrawals: "0", invalidations: "0" });
+            expect(remaining).toEqual({ jobs: "0", generations: "0", withdrawals: "0", invalidations: "0" });
           }
         } finally {
           await pool.query(
@@ -287,7 +290,13 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     `, [first.id, randomUUID()]);
     if (!sibling) throw new Error("The sibling approval job was not inserted.");
 
-    await database.transaction(tx => requestJobCancellation(tx, first.id));
+    const cancelled = await cancelJob(database.store, first.id);
+    expect(cancelled).toMatchObject({
+      cancellationChanged: true, job: { state: "cancelled", reasonCode: "MANUAL_CANCEL", terminalAt: expect.any(Date) },
+    });
+    await expect(cancelJob(database.store, first.id)).resolves.toMatchObject({
+      cancellationChanged: false, job: { terminalAt: cancelled.job.terminalAt },
+    });
     const beforeWithdrawal = await database.pool.query<{ id: string; state: string; reasonCode: string | null }>(`
       SELECT id, state, reason_code AS "reasonCode"
       FROM autoworker.jobs WHERE id = ANY($1::uuid[]) ORDER BY id
@@ -321,7 +330,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     ].sort((a, b) => a.id.localeCompare(b.id)));
   });
 
-  it("preserves the first cancellation cause and timestamp on repeated requests", async () => {
+  it("preserves an active job's manual cancellation through a repeat and approval withdrawal", async () => {
     const result = await schedule({});
     const run = result.persisted[0];
     if (!run) throw new Error("The approved run was not persisted.");
@@ -329,18 +338,21 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       "UPDATE autoworker.jobs SET state = 'running', attempt_id = $2 WHERE id = $1",
       [run.id, randomUUID()],
     );
-    await database.transaction(tx => requestJobCancellation(tx, run.id));
-    const first = await database.pool.query<{ cancelRequestedAt: Date; reasonCode: string }>(
-      'SELECT cancel_requested_at AS "cancelRequestedAt", reason_code AS "reasonCode" FROM autoworker.jobs WHERE id = $1',
-      [run.id],
-    );
-    await expect(database.transaction(tx => requestJobCancellation(tx, run.id))).resolves.toBe(false);
-    const repeated = await database.pool.query<{ cancelRequestedAt: Date; reasonCode: string; state: string; terminalAt: Date | null }>(
-      'SELECT cancel_requested_at AS "cancelRequestedAt", reason_code AS "reasonCode", state, terminal_at AS "terminalAt" FROM autoworker.jobs WHERE id = $1',
-      [run.id],
-    );
-    expect(repeated.rows[0]).toMatchObject({
-      cancelRequestedAt: first.rows[0].cancelRequestedAt,
+    const first = await cancelJob(database.store, run.id);
+    expect(first.cancellationChanged).toBe(true);
+    expect(first.job.cancelRequestedAt).toBeInstanceOf(Date);
+    await expect(cancelJob(database.store, run.id)).resolves.toMatchObject({ cancellationChanged: false });
+    await database.transaction(tx => revokeFromAuthenticatedEvent(tx, {
+      ...result.event,
+      type: "work_item.updated",
+      workItem: { ...result.event.workItem, labels: [] },
+      changes: { labels: { previous: ["agent:ready"], current: [] } },
+      labelsAdded: [],
+      labelsRemoved: ["agent:ready"],
+    }, resolveConfig(configSnapshot(result.bindingId, revision))));
+    await expect(database.transaction(tx => database.store.getApproval(run.approvalId, tx))).resolves.toBeNull();
+    expect(await database.store.getJob(run.id)).toMatchObject({
+      cancelRequestedAt: first.job.cancelRequestedAt,
       reasonCode: "MANUAL_CANCEL",
       state: "cancel_requested",
       terminalAt: null,
@@ -637,7 +649,9 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       return delayedRead.promise;
     };
     const control = new RunControl(database.store, result.config, { get: () => result.provider });
-    const oldGenerationGuard = control.assertWriteAllowed({ ...attempt, effect: "repository" });
+    const begin = vi.fn(async () => "sent");
+    const preflight = vi.fn(async () => {});
+    const oldGenerationGuard = control.guardedDispatch({ ...attempt, effect: "repository" }, preflight)(begin);
     await readStarted.promise;
 
     const withdrawal = {
@@ -656,16 +670,18 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
       tx, withdrawal, resolveConfig(configSnapshot(result.bindingId, revision)),
     ));
     result.provider.setIssueLabels(result.event.workItem.ref, ["agent:ready"]);
-    const nextApprovalId = await database.transaction(tx => grantApproval(
-      tx,
-      approvalScope(implementation, result.event.workItem.ref.iid),
-      revision,
-      new Date(start.getTime() + 10_000).toISOString(),
-    ));
+    const scope = approvalScope(implementation, result.event.workItem.ref.iid);
+    const nextApprovalId = await database.transaction(async tx => {
+      await lockApprovalItem(tx, scope);
+      return grantApproval(tx, scope, revision, new Date(start.getTime() + 10_000).toISOString());
+    });
     if (!nextApprovalId) throw new Error("The second approval generation was not created.");
 
-    delayedRead.resolve(approvedIssue({ ref: result.event.workItem.ref }));
+    delayedRead.resolve(issue({ ref: result.event.workItem.ref, labels: [] }));
     await expect(oldGenerationGuard).rejects.toMatchObject({ code: "RUN_CANCELLED" });
+    expect(preflight).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(nextApprovalId).not.toBe(run.approvalId);
     await expect(database.transaction(tx => database.store.getApproval(nextApprovalId, tx)))
       .resolves.not.toBeNull();
     const state = await database.pool.query<{ state: string; reasonCode: string }>(
@@ -693,8 +709,10 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     result.provider.loadWorkItem = async () => { throw new Error("provider unavailable"); };
     const control = new RunControl(database.store, result.config, { get: () => result.provider });
 
-    await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
+    const begin = vi.fn(async () => "sent");
+    await expect(control.guardedDispatch({ ...attempt, effect: "repository" })(begin))
       .rejects.toMatchObject({ code: "APPROVAL_CHECK_UNAVAILABLE" });
+    expect(begin).not.toHaveBeenCalled();
     await expect(database.transaction(tx => database.store.getApproval(run.approvalId!, tx)))
       .resolves.not.toBeNull();
     const state = await database.pool.query<{ state: string; reasonCode: string | null }>(
@@ -706,10 +724,13 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
 
   it("does not perform an approval read for an independent reply", async () => {
     const bindingId = `reply-${randomUUID()}`;
+    ownedBindingIds.add(bindingId);
     const snapshot = configSnapshot(bindingId, revision);
     snapshot.files.set(
       "workflows/implement.yaml",
-      snapshot.files.get("workflows/implement.yaml")!.replace("type: implement", "type: handle_feedback"),
+      snapshot.files.get("workflows/implement.yaml")!
+        .replace("work_item.created, work_item.updated", "work_item.comment.created")
+        .replace("type: implement", "type: reply"),
     );
     snapshot.files.set(
       "profiles/pilot.yaml",
@@ -725,8 +746,8 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     await database.pool.query(`
       INSERT INTO autoworker.jobs
         (id, config_revision, binding_id, work_item_source_id, work_item_project_key,
-         work_item_iid, repository_source_id, repository_key, comment_subject, note_id, action, not_before)
-      VALUES ($1, $2, $3, $4, $5, 771, $4, $5, 'work_item', 772, 'reply', clock_timestamp())
+         work_item_iid, repository_source_id, repository_key, review_iid, comment_subject, note_id, action, not_before)
+      VALUES ($1, $2, $3, $4, $5, 771, $4, $5, 773, 'work_item', 772, 'reply', clock_timestamp())
     `, [jobId, revision, bindingId, source.id, repositoryKey(source)]);
     const attemptId = await database.transaction(tx => database.store.claimRun(tx, jobId));
     if (!attemptId) throw new Error("The independent reply job could not be claimed.");
@@ -742,8 +763,17 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     const loadWorkItem = vi.spyOn(provider, "loadWorkItem");
     const control = new RunControl(database.store, config, { get: () => provider });
 
-    await expect(control.guardedDispatch({ ...attempt, effect: "reply" })(async () => "reply sent"))
+    const checkClaim = vi.fn(async () => {});
+    const send = control.guardedDispatch({ ...attempt, effect: "reply", assertQueueClaim: checkClaim });
+    await expect(send(async () => "reply sent"))
       .resolves.toBe("reply sent");
+    expect(checkClaim).toHaveBeenCalledOnce();
+    await database.pool.query(
+      "UPDATE autoworker.jobs SET note_id = NULL, comment_subject = NULL WHERE id = $1", [jobId],
+    );
+    const begin = vi.fn(async () => "sent");
+    await expect(send(begin)).rejects.toMatchObject({ code: "ACTION_NOT_PERMITTED" });
+    expect(begin).not.toHaveBeenCalled();
     expect(loadWorkItem).not.toHaveBeenCalled();
   });
 });

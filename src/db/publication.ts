@@ -319,6 +319,7 @@ async function linkDraftReview(
     existing.workItemSourceId === job.workItemSourceId &&
     existing.workItemProjectKey === job.workItemProjectKey &&
     existing.workItemIid === job.workItemIid &&
+    (job.action !== "implement" || existing.implementationBindingId === job.bindingId) &&
     existing.targetBranch === targetBranch &&
     existing.confirmedSha === confirmedSha;
 }
@@ -335,10 +336,11 @@ async function advanceLinkedHead(
     WHERE repository_key = $1 AND bot_branch = $2
       AND work_item_source_id = $3 AND work_item_project_key = $4 AND work_item_iid = $5
       AND review_iid = $6 AND target_branch = $7 AND confirmed_sha = $8
+      AND ($10::text IS NULL OR implementation_binding_id = $10)
     RETURNING review_iid
   `, [
     job.repositoryKey, branch, job.workItemSourceId, job.workItemProjectKey, job.workItemIid,
-    reviewIid, target, expectedSha, newSha,
+    reviewIid, target, expectedSha, newSha, job.action === "implement" ? job.bindingId : null,
   ]);
   if (rows.length !== 1) throw new WorkLinkConflict();
 }
@@ -384,6 +386,32 @@ export type ObservedEffect =
   | { kind: "draft"; branch: string; iid: number; url?: string; headSha: string; expectedSha: string }
   | { kind: "reply"; noteId: number };
 
+async function confirmDraft(
+  tx: RuntimeTransaction, job: JobRecord, before: PublicationRecord,
+  effect: Extract<ObservedEffect, { kind: "draft" }>,
+): Promise<string> {
+  if (effect.headSha !== effect.expectedSha || effect.expectedSha !== before.pushedSha ||
+      effect.branch !== before.branch) return "draft_head_conflict";
+
+  // Recovery catches ownership conflicts inside this transaction. Lock and
+  // validate the owner before changing either the link or the dispatch marker.
+  const pending = job.action === "implement" && job.reviewIid === null && before.reviewIid === null;
+  if (pending) {
+    const owner = await findPendingBotBranch(tx, job.repositoryKey, effect.branch, true);
+    if (!owner || !before.target || !samePendingOwner(owner, job, before.target) ||
+        owner.confirmedSha !== effect.headSha) throw new PendingBotBranchConflict();
+  }
+  const linked = await linkDraftReview(
+    tx, job, effect.branch, effect.iid, before.target ?? "", effect.headSha, effect.url,
+  );
+  if (!linked) return "work_link_conflict";
+  if (pending && !await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.headSha)) {
+    // A locked row disappearing is a storage failure: roll back the entire transaction.
+    throw new Error("The locked pending branch could not be retired.");
+  }
+  return "draft_created";
+}
+
 /** Call under the attempt job lock, including for a cancel-requested job. */
 export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effect: ObservedEffect): Promise<void> {
   const before = await readPublication(tx, job.id, true);
@@ -409,6 +437,8 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
       await recordPendingBotBranch(tx, job, before.branch, before.target, effect.sha, before.expectedSha);
     }
   }
+  const step = effect.kind === "draft" ? await confirmDraft(tx, job, before, effect)
+    : effect.kind === "push" ? "pushed" : "reply_posted";
   const { rows } = await tx.executeSql(`
     UPDATE autoworker.publications
     SET dispatching = NULL, updated_at = clock_timestamp(),
@@ -417,41 +447,12 @@ export async function recordEffect(tx: RuntimeTransaction, job: JobRecord, effec
         reply_note_id = COALESCE($6, reply_note_id), review_head_sha = COALESCE($7, review_head_sha)
     WHERE job_id = $1 AND (dispatching = $2 OR
       ($2 = 'reply' AND dispatching IS NULL AND reply_note_id IS NULL AND reply_marker IS NOT NULL))
-    RETURNING job_id, bot_branch AS branch, target_branch AS target,
-              expected_branch_sha AS "expectedSha", pushed_sha AS "pushedSha",
-              review_iid::float8 AS "reviewIid"
+    RETURNING job_id
   `, [job.id, effect.kind, effect.kind === "push" ? effect.sha : null,
     effect.kind === "draft" ? effect.iid : null, effect.kind === "draft" ? effect.url ?? null : null,
     effect.kind === "reply" ? effect.noteId : null, effect.kind === "draft" ? effect.headSha : null]);
-  const publication = rows[0] as {
-    branch: string | null;
-    target: string | null;
-    expectedSha: string | null;
-    pushedSha: string | null;
-    reviewIid: number | null;
-  } | undefined;
-  if (!publication) throw new Error("The observed write has no matching publication intent.");
-  if (effect.kind === "draft" &&
-      (effect.headSha !== effect.expectedSha || effect.expectedSha !== publication.pushedSha ||
-       effect.branch !== publication.branch)) {
-    await recordStep(tx, job, "draft_head_conflict");
-  } else if (effect.kind === "draft") {
-    const linked = await linkDraftReview(
-      tx, job, effect.branch, effect.iid, before.target ?? "", effect.headSha, effect.url,
-    );
-    if (!linked) {
-      await recordStep(tx, job, "work_link_conflict");
-    } else {
-      if (job.action === "implement" && job.reviewIid === null && before.reviewIid === null) {
-        if (!await retirePendingBotBranch(tx, job.repositoryKey, effect.branch, effect.expectedSha)) {
-          throw new PendingBotBranchConflict();
-        }
-      }
-      await recordStep(tx, job, "draft_created");
-    }
-  }
-  if (effect.kind === "push") await recordStep(tx, job, "pushed");
-  if (effect.kind === "reply") await recordStep(tx, job, "reply_posted");
+  if (rows.length !== 1) throw new Error("The observed write has no matching publication intent.");
+  await recordStep(tx, job, step);
 }
 
 export async function recordStep(
