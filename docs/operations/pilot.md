@@ -293,8 +293,10 @@ with Issue and Comment (Note) events enabled. Match `webhookVerification`:
 Keep TLS verification enabled. Set up `agent:ready` as the pilot approval
 label or label-backed board column. Only explicitly authorized GitLab user IDs
 can authorize jobs. Authenticated withdrawals or closures revoke immediately
-in the ingress transaction, even if a run is busy. The worker also rechecks
-live approval before starting and before every write.
+in the ingress transaction, even if a run is busy. The worker also checks
+live approval before starting approved work and on both sides of the remote
+preflight for each approval-dependent write. If either issue read fails,
+the worker does not submit the write.
 
 ## Diagnose jobs and recover
 

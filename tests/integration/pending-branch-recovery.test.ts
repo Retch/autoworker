@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { describeDatabase, openIsolatedTestDatabase, type IsolatedTestDatabase } from "../support/database.js";
+import { dispatchAfterChecks } from "../support/fixtures.js";
 import {
   botBranch, findPendingBotBranch, findWorkLink, hasUnresolvedBranchPublication, insertPublication,
   PendingBotBranchConflict, recordEffect, recordPendingBotBranch,
@@ -517,11 +518,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       store,
       config: { loadConfig: vi.fn(async () => ({})) } as never,
       control: {
-        guardedDispatch: vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
-          async <T>(begin: () => Promise<T>) => {
-            await preflight?.();
-            return begin();
-          }),
+        guardedDispatch: vi.fn(dispatchAfterChecks),
       } as never,
       providers: { get: () => provider } as never,
       worktrees: {
@@ -662,11 +659,7 @@ describeDatabase("PostgreSQL pending bot-branch recovery", () => {
       store,
       config: { loadConfig: vi.fn(async () => ({})) } as never,
       control: {
-        guardedDispatch: vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
-          async <T>(begin: () => Promise<T>) => {
-            await preflight?.();
-            return begin();
-          }),
+        guardedDispatch: vi.fn(dispatchAfterChecks),
       } as never,
       providers: { get: () => provider } as never,
       worktrees: { repositoryDirectory: vi.fn(async () => "/private/repository-cache") } as never,

@@ -20,6 +20,7 @@ flowchart LR
     W -->|"save one publication intent before writes"| DB
     DB -->|"intent, cancellation state and verified branch owner before draft submission"| W
     W -->|"live withdrawal: revoke the observed generation even during manual cancellation"| DB
+    W -->|"check required live approval before and after remote preflight"| API
     W -->|"guard each write; confirm any required push before draft or thread reply"| API
     CANCEL["jobs cancel"] --> DB
     DB -->|"poll cancellation; deny new writes after withdrawal"| W
@@ -91,8 +92,11 @@ preparation. Other jobs sharing the approval are cancelled by the withdrawal.
 An incompatible binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.
-Every write checks local authorization. Approval-dependent writes also require
-a live approval check; a zero-second delay skips waiting, not authorization. A submitted
+Every write checks local authorization. For approval-dependent pushes, draft
+creation and replies, the worker reads the issue before and after checking
+remote state. A missing approval or failed read blocks submission even if the
+withdrawal webhook has not arrived. A zero-second delay skips waiting, not
+authorization. A submitted
 request may still reach GitLab after cancellation, so confirmed effects are
 recorded and uncertain responses remain fenced for reconciliation.
 

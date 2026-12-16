@@ -6,7 +6,7 @@ import {
 import { repositoryKey as canonicalRepositoryKey, resolveConfig, type ResolvedBinding } from "../../src/config/resolve.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import { DEFAULT_LIMITS, type SourceConfig } from "../../src/config/schema.js";
-import { ReviewBranchConflict, type Review } from "../../src/providers/contracts.js";
+import { ReviewBranchConflict, type Review, type WorkItem } from "../../src/providers/contracts.js";
 import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
 import { commitChanges, pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
@@ -15,6 +15,7 @@ import { prepareProfileSkills } from "../../src/skills/lock.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { runCheck } from "../../src/worker/check.js";
 import { RunControl } from "../../src/worker/control.js";
+import { dispatchAfterChecks } from "../support/fixtures.js";
 
 vi.mock("../../src/worker/git.js", () => ({
   remoteHead: vi.fn(),
@@ -433,7 +434,7 @@ describe("durable pending bot-branch ownership", () => {
     })).rejects.toBe(outage);
   });
 
-  function withdrawnApproval(beforeResponse?: () => Promise<void>) {
+  function approvalGuard(beforeResponse?: () => Promise<void>) {
     const revision = "c".repeat(40);
     const currentJob = job({ configRevision: revision, state: "running" });
     const approvalBinding = {
@@ -448,9 +449,10 @@ describe("durable pending bot-branch ownership", () => {
     vi.mocked(resolveConfig).mockReturnValue({
       bindings: new Map([[approvalBinding.binding.id, approvalBinding]]),
     } as never);
+    let observedAt = "2026-12-01T10:00:00Z";
     const executeSql = vi.fn(async (sql: string) => ({
       rows: sql.includes('clock_timestamp()::text AS "observedAt"')
-        ? [{ observedAt: "2026-12-01T10:00:00Z" }]
+        ? [{ observedAt }]
         : [],
     }));
     const tx = { executeSql } as unknown as RuntimeTransaction;
@@ -467,13 +469,14 @@ describe("durable pending bot-branch ownership", () => {
         repositoryKey: currentJob.repositoryKey,
       })),
     };
+    const item: WorkItem = {
+      ref: { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid },
+      state: "open", labels: [], title: "Current item", description: "Current description",
+    };
     const provider = {
       loadWorkItem: vi.fn(async () => {
         await beforeResponse?.();
-        return {
-          ref: { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid },
-          state: "open", labels: [], title: "Current item", description: "Current description",
-        };
+        return { ...item };
       }),
     };
     const control = new RunControl(
@@ -490,11 +493,58 @@ describe("durable pending bot-branch ownership", () => {
       assertQueueClaim: vi.fn(async () => undefined),
     };
 
-    return { currentJob, control, attempt, provider, executeSql };
+    return { currentJob, control, attempt, provider, executeSql, item, setTime: (time: string) => { observedAt = time; } };
   }
 
+  it("revokes approval withdrawn during remote preflight before arming or starting a write", async () => {
+    const { control, attempt, currentJob, item, executeSql, setTime } = approvalGuard();
+    item.labels = ["agent:ready"];
+    const afterPreflight = "2026-12-01T10:01:00Z";
+    const arm = vi.fn(async () => {});
+    const begin = vi.fn(async () => "sent");
+    const dispatch = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
+      item.labels = [];
+      setTime(afterPreflight);
+    }, arm);
+
+    await expect(dispatch(begin)).rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
+    expect(arm).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(executeSql).toHaveBeenCalledWith(
+      expect.stringContaining("UPDATE autoworker.approval_generations"),
+      expect.arrayContaining([currentJob.approvalId, "APPROVAL_NOT_LIVE", afterPreflight]),
+    );
+  });
+
+  it("blocks an unavailable post-preflight read without revoking the approval", async () => {
+    const { control, attempt, item, provider, executeSql } = approvalGuard();
+    item.labels = ["agent:ready"];
+    const begin = vi.fn(async () => "sent");
+    const dispatch = control.guardedDispatch({ ...attempt, effect: "repository" }, async () => {
+      provider.loadWorkItem.mockRejectedValueOnce(new Error("provider unavailable"));
+    });
+
+    await expect(dispatch(begin)).rejects.toMatchObject({ code: "APPROVAL_CHECK_UNAVAILABLE" });
+    expect(begin).not.toHaveBeenCalled();
+    expect(executeSql.mock.calls.some(([sql]) => sql.includes("UPDATE autoworker.approval_generations"))).toBe(false);
+  });
+
+  it("arms and submits once only after the second live approval read", async () => {
+    const order: string[] = [];
+    const { control, attempt, item } = approvalGuard(async () => { order.push("live"); });
+    item.labels = ["agent:ready"];
+    attempt.assertQueueClaim.mockImplementation(async () => { order.push("claim"); });
+    const dispatch = control.guardedDispatch(
+      { ...attempt, effect: "repository" },
+      async () => { order.push("preflight"); },
+      async () => { order.push("arm"); },
+    );
+    await dispatch(async () => { order.push("send"); });
+    expect(order).toEqual(["live", "preflight", "live", "arm", "claim", "send"]);
+  });
+
   it("revokes admission when the fresh approval's live label has been withdrawn", async () => {
-    const { currentJob, control, attempt, provider, executeSql } = withdrawnApproval();
+    const { currentJob, control, attempt, provider, executeSql } = approvalGuard();
     await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
       .rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
 
@@ -509,7 +559,7 @@ describe("durable pending bot-branch ownership", () => {
   it("persists a withdrawal returned by an in-flight poll while the monitor stops", async () => {
     const started = Promise.withResolvers<void>();
     const response = Promise.withResolvers<void>();
-    const { control, attempt, executeSql, currentJob } = withdrawnApproval(() => {
+    const { control, attempt, executeSql, currentJob } = approvalGuard(() => {
       started.resolve();
       return response.promise;
     });
@@ -834,11 +884,7 @@ describe("durable pending bot-branch ownership", () => {
         dispatch(async () => review)),
     };
     const providers = { get: () => provider };
-    const guardedDispatch = vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
-      async <T>(begin: () => Promise<T>) => {
-        await preflight?.();
-        return begin();
-      });
+    const guardedDispatch = vi.fn(dispatchAfterChecks);
     vi.mocked(resolveConfig).mockReturnValue({ bindings: new Map([[binding.binding.id, binding]]) } as never);
     vi.mocked(remoteHead).mockResolvedValue(shaA);
     const publisherDependencies = {

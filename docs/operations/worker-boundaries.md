@@ -57,15 +57,17 @@ pinned package are pending runtime verification.
   read to settle under the original attempt signal. Commit publication intent
   first, then use `guardedDispatch` for every push, draft creation, and reply.
   A zero-second approval delay changes scheduling only; it never skips the
-  live check. Capture database `observedAt` before the provider read and do
-  that read outside a transaction. Run provider preflight only after local
-  authorization and, for approval-dependent writes, a positive live
-  observation. Recheck cancellation and the compatible active revision after
-  preflight.
+  live check. For approval-dependent writes, require a positive live read
+  before provider preflight and another after it, before arming the write.
+  Capture a fresh database `observedAt` before each read and perform the
+  provider request outside the transaction. An unavailable read blocks
+  submission without revoking the approval. Independent replies need no
+  approval read.
 - Independent admission without preflight uses the initial locked local check.
   After a positive live read or preflight, rerun `checkLocal` in a final
   transaction, requiring the exact initial revision only if preflight ran.
-  A negative live observation skips preflight. Under the revision, item and job
+  A negative first observation skips preflight. Either negative observation
+  blocks arming and dispatch. Under the revision, item and job
   locks, verify the attempt and revoke only the original, still-active generation.
   A compatible revision change or manual cancellation during the read does not
   discard the observation. Commit before raising `APPROVAL_REVOKED` or, if

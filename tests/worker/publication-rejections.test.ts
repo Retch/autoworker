@@ -12,6 +12,7 @@ import { GitLabHttpError } from "../../src/providers/gitlab/client.js";
 import { Publisher } from "../../src/worker/publish.js";
 import { pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { commentDigest } from "../../src/workflows/review.js";
+import { dispatchAfterChecks } from "../support/fixtures.js";
 
 vi.mock("../../src/config/resolve.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/config/resolve.js")>();
@@ -275,11 +276,7 @@ function providerHarness(options: {
     internal: false,
     edited: false,
   };
-  const guardedDispatch = vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
-    async <T>(begin: () => Promise<T>): Promise<T> => {
-      await preflight?.();
-      return begin();
-    });
+  const guardedDispatch = vi.fn(dispatchAfterChecks);
   const provider = {
     repositoryAccess: vi.fn(async () => ({
       defaultBranch: "main",

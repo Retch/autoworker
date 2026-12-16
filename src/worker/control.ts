@@ -129,19 +129,20 @@ export class RunControl {
   /**
    * Bind an actual write to the final queue/app/approval checks. `begin` must
    * synchronously issue fetch or spawn Git on entry and return its response
-   * promise. The preflight runs after live approval; it may commit the dispatch
-   * marker before the final queue, revision, item and job fence.
+   * promise. Keep remote preflight between live approval reads. Commit the
+   * dispatch marker only after those reads, before the final local checks.
    */
-  guardedDispatch(input: WriteGuardInput, remotePreflight?: () => Promise<void>): DispatchWrite {
+  guardedDispatch(input: WriteGuardInput, preflight?: () => Promise<void>, arm?: () => Promise<void>): DispatchWrite {
     return async <T>(begin: () => Promise<T>) => {
-      const { response } = await this.authorize(input, begin, remotePreflight);
+      const { response } = await this.authorize(input, { begin, preflight, arm });
       if (!response) throw new Error("The write was not dispatched.");
       return response;
     };
   }
 
   private async authorize<T>(
-    input: WriteGuardInput, begin?: () => Promise<T>, remotePreflight?: () => Promise<void>,
+    input: WriteGuardInput,
+    write?: { begin: () => Promise<T>; preflight?: () => Promise<void>; arm?: () => Promise<void> },
   ): Promise<{ permit: WritePermit; response?: Promise<T> }> {
     const job = await this.store.getJob(input.jobId);
     this.checkAttempt(job, input);
@@ -169,14 +170,14 @@ export class RunControl {
     const dispatch = async (tx: RuntimeTransaction, permit: WritePermit) => {
       await input.assertQueueClaim(tx);
       input.signal.throwIfAborted();
-      const response = begin?.();
+      const response = write?.begin();
       // Keep the response out of the DB transaction, including immediate rejection.
       void response?.catch(() => {});
       return { permit, response };
     };
     const checkLocal = (tx: RuntimeTransaction, expectedRevision?: string) =>
       this.checkLocal(tx, input, original, job, load, expectedRevision);
-    if (!job.approvalId && !remotePreflight) {
+    if (!job.approvalId && !write?.preflight && !write?.arm) {
       return input.transaction(async tx => dispatch(tx, (await checkLocal(tx)).permit));
     }
     const initial = await input.transaction(async tx => {
@@ -188,8 +189,8 @@ export class RunControl {
       };
     });
 
-    let approvedItem: WorkItem | undefined;
-    if (initial.approval) {
+    const readLiveApproval = async (observedAt: string | undefined): Promise<WorkItem | undefined> => {
+      if (!initial.approval) return;
       const { binding, scope, id } = initial.approval;
       const source = binding.workItems;
       const ref: WorkItemRef = {
@@ -198,35 +199,41 @@ export class RunControl {
       let item: WorkItem;
       try {
         item = await this.providers.get(source.provider).loadWorkItem(source, ref);
-        if (liveApproval(item, ref, binding.workflow.approval.label)) approvedItem = item;
+        if (liveApproval(item, ref, binding.workflow.approval.label)) return item;
       } catch {
         throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
       }
-      if (!approvedItem) {
-        // A cancelled job cannot write, but its observation still applies to sibling jobs.
-        const denial = await input.transaction<DenialCode>(async tx => {
-          await this.store.getActiveRevision(tx); // Keep the revision → item → job lock order.
-          await lockApprovalItem(tx, scope);
-          const current = await this.store.getJob(input.jobId, tx);
-          if (!current || current.attemptId !== input.attemptId || current.approvalId !== id) {
-            throw new WriteDenied("STALE_ATTEMPT");
-          }
-          const cancelled = current.state === "cancel_requested" || current.state === "cancelled";
-          if (!cancelled) this.checkAttempt(current, input);
-          if (await this.store.getApproval(id, tx)) {
-            await applyRevocation(tx, {
-              scope, approvalId: id, reason: "APPROVAL_NOT_LIVE", occurredAt: item.updatedAt, observedAt: initial.observedAt,
-            });
-          }
-          return cancelled ? "RUN_CANCELLED" : "APPROVAL_REVOKED";
-        });
-        throw new WriteDenied(denial);
+      // A cancelled job cannot write, but its observation still applies to sibling jobs.
+      const denial = await input.transaction<DenialCode>(async tx => {
+        await this.store.getActiveRevision(tx); // Keep the revision → item → job lock order.
+        await lockApprovalItem(tx, scope);
+        const current = await this.store.getJob(input.jobId, tx);
+        if (!current || current.attemptId !== input.attemptId || current.approvalId !== id) {
+          throw new WriteDenied("STALE_ATTEMPT");
+        }
+        const cancelled = current.state === "cancel_requested" || current.state === "cancelled";
+        if (!cancelled) this.checkAttempt(current, input);
+        if (await this.store.getApproval(id, tx)) {
+          await applyRevocation(tx, {
+            scope, approvalId: id, reason: "APPROVAL_NOT_LIVE", occurredAt: item.updatedAt, observedAt,
+          });
+        }
+        return cancelled ? "RUN_CANCELLED" : "APPROVAL_REVOKED";
+      });
+      throw new WriteDenied(denial);
+    };
+
+    let approvedItem = await readLiveApproval(initial.observedAt);
+    if (write?.preflight) {
+      await write.preflight();
+      if (initial.approval) {
+        const observedAt = await input.transaction(beginApprovalObservation);
+        approvedItem = await readLiveApproval(observedAt);
       }
     }
-
-    await remotePreflight?.();
+    await write?.arm?.();
     return input.transaction(async tx => {
-      const local = await checkLocal(tx, remotePreflight ? initial.revision : undefined);
+      const local = await checkLocal(tx, write?.preflight ? initial.revision : undefined);
       local.permit.approvedItem = approvedItem;
       return dispatch(tx, local.permit);
     });

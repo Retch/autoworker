@@ -12,6 +12,15 @@ import type { ResolvedConfig } from "../../src/config/resolve.js";
 import { DEFAULT_LIMITS, type SourceConfig, type WorkflowConfig } from "../../src/config/schema.js";
 import type { JobRecord } from "../../src/db/store.js";
 import type { PublicationRecord } from "../../src/db/publication.js";
+import type { RunControl } from "../../src/worker/control.js";
+
+/** Exercise publisher preflight and durable markers without the authorization store. */
+export const dispatchAfterChecks: RunControl["guardedDispatch"] = (_input, preflight, arm) =>
+  async begin => {
+    await preflight?.();
+    await arm?.();
+    return begin();
+  };
 
 export const revision = "a".repeat(40);
 

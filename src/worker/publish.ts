@@ -115,11 +115,13 @@ export class Publisher {
       let armed = false;
       let entered = false;
       let response: Promise<T> | undefined;
-      const guard = this.deps.control.guardedDispatch({ ...attempt, effect: effect === "reply" ? "reply" : "repository" }, async () => {
-        await preflight();
+      const arm = async () => {
         armed = await inAttempt(this.deps.store, attempt, (tx, job) => armEffect(tx, job, effect));
         if (!armed) throw new WriteDenied("RUN_CANCELLED");
-      });
+      };
+      const guard = this.deps.control.guardedDispatch(
+        { ...attempt, effect: effect === "reply" ? "reply" : "repository" }, preflight, arm,
+      );
       try {
         return await guard(() => {
           entered = true;

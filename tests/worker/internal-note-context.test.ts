@@ -9,6 +9,7 @@ import { Publisher } from "../../src/worker/publish.js";
 import { JobBlocked, loadAuthorizedComment, loadTaskContext, taskPrompt } from "../../src/worker/context.js";
 import { commentDigest } from "../../src/workflows/review.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
+import { dispatchAfterChecks } from "../support/fixtures.js";
 
 vi.mock("../../src/runner/acp-stdio.js", () => ({ runAgent: vi.fn() }));
 vi.mock("../../src/config/resolve.js", async importOriginal => {
@@ -332,11 +333,7 @@ describe("worker internal note context", () => {
       assertQueueClaim: vi.fn(async () => undefined),
     };
     const control = {
-      guardedDispatch: vi.fn((_input: unknown, preflight?: () => Promise<void>) =>
-        async <T>(begin: () => Promise<T>) => {
-          await preflight?.();
-          return begin();
-        }),
+      guardedDispatch: vi.fn(dispatchAfterChecks),
     };
     const worktrees = {
       readReply: vi.fn(async () => "A public response"),
