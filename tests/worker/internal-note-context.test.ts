@@ -214,6 +214,7 @@ describe("worker internal note context", () => {
       binding,
       providers as never,
       link,
+      await providers.provider.loadWorkItem(),
     )).rejects.toBeInstanceOf(JobBlocked);
 
     const worker = new RunWorker({

@@ -55,8 +55,8 @@ const review = {
   draft: true,
 };
 const workItem = {
-  ref: { kind: "work_item", sourceId: "gitlab", projectId: 5, iid: 42 },
-  state: "open",
+  ref: { kind: "work_item" as const, sourceId: "gitlab", projectId: 5, iid: 42 },
+  state: "open" as const,
   labels: ["agent:ready"],
   title: "Linked work item",
   description: "Current item context",
@@ -170,7 +170,7 @@ describe("linked review precedence over pending bot-branch adoption", () => {
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });
-    vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue(undefined as never);
+    vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue({ job: currentJob, binding, approvedItem: workItem });
     vi.spyOn(worker.control, "monitor").mockReturnValue({
       signal: new AbortController().signal,
       stop: vi.fn(async () => undefined),
@@ -186,7 +186,7 @@ describe("linked review precedence over pending bot-branch adoption", () => {
     expect(worktrees.fetchBase).toHaveBeenCalledWith(
       { source }, { reviewIid: review.ref.iid, expectedSha: sha },
     );
-    expect(loadTaskContext).toHaveBeenCalledWith(currentJob, binding, expect.anything(), link);
+    expect(loadTaskContext).toHaveBeenCalledWith(currentJob, binding, expect.anything(), link, workItem);
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({
       model: "openai/test-model",
       instructions: "Use current context.",

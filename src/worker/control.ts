@@ -4,7 +4,7 @@ import type { ConfigRepository } from "../config/revisions.js";
 import type { PilotLimits } from "../config/schema.js";
 import { findWorkLink } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore, RuntimeTransaction } from "../db/store.js";
-import type { DispatchWrite, WorkItemRef } from "../providers/contracts.js";
+import type { DispatchWrite, WorkItem, WorkItemRef } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import {
   applyRevocation, approvalScope, beginApprovalObservation, liveApproval, lockApprovalItem,
@@ -24,6 +24,8 @@ export interface WritePermit {
   binding: ResolvedBinding;
   /** Implementation workflow which granted approval, possibly a different binding. */
   approvalBinding?: ResolvedBinding;
+  /** The exact provider snapshot that passed the live approval check. */
+  approvedItem?: WorkItem;
 }
 
 type DenialCode =
@@ -186,22 +188,21 @@ export class RunControl {
       };
     });
 
+    let approvedItem: WorkItem | undefined;
     if (initial.approval) {
       const { binding, scope, id } = initial.approval;
       const source = binding.workItems;
       const ref: WorkItemRef = {
         kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: job.workItemIid,
       };
-      let permitted: boolean;
-      let updatedAt: string | undefined;
+      let item: WorkItem;
       try {
-        const item = await this.providers.get(source.provider).loadWorkItem(source, ref);
-        permitted = liveApproval(item, ref, binding.workflow.approval.label);
-        updatedAt = item.updatedAt;
+        item = await this.providers.get(source.provider).loadWorkItem(source, ref);
+        if (liveApproval(item, ref, binding.workflow.approval.label)) approvedItem = item;
       } catch {
         throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
       }
-      if (!permitted) {
+      if (!approvedItem) {
         // A cancelled job cannot write, but its observation still applies to sibling jobs.
         const denial = await input.transaction<DenialCode>(async tx => {
           await this.store.getActiveRevision(tx); // Keep the revision → item → job lock order.
@@ -214,7 +215,7 @@ export class RunControl {
           if (!cancelled) this.checkAttempt(current, input);
           if (await this.store.getApproval(id, tx)) {
             await applyRevocation(tx, {
-              scope, approvalId: id, reason: "APPROVAL_NOT_LIVE", occurredAt: updatedAt, observedAt: initial.observedAt,
+              scope, approvalId: id, reason: "APPROVAL_NOT_LIVE", occurredAt: item.updatedAt, observedAt: initial.observedAt,
             });
           }
           return cancelled ? "RUN_CANCELLED" : "APPROVAL_REVOKED";
@@ -226,6 +227,7 @@ export class RunControl {
     await remotePreflight?.();
     return input.transaction(async tx => {
       const local = await checkLocal(tx, remotePreflight ? initial.revision : undefined);
+      local.permit.approvedItem = approvedItem;
       return dispatch(tx, local.permit);
     });
   }
@@ -251,7 +253,9 @@ export class RunControl {
     });
     const approval = effect === "repository" ? poll(limits.approvalPollSeconds, async () => {
       try {
-        await this.assertWriteAllowed({ ...attempt, signal, effect });
+        // Stop scheduling polls on monitor shutdown, but finish an observation
+        // already in flight under the actual queue/lease signal.
+        await this.assertWriteAllowed({ ...attempt, effect });
       } catch (error) {
         // A temporary provider outage cannot grant a write. The next guard must revalidate.
         if (!(error instanceof WriteDenied) || error.code !== "APPROVAL_CHECK_UNAVAILABLE") throw error;

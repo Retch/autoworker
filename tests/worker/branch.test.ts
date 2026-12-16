@@ -8,7 +8,7 @@ import { selectBranch } from "../../src/worker/branch.js";
 import { assertConfirmedReview } from "../../src/worker/context.js";
 import { remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
-import { binding, botReview, issue, job, source } from "../support/fixtures.js";
+import { approvedIssue, binding, botReview, issue, job, source } from "../support/fixtures.js";
 
 vi.mock("../../src/worker/git.js", () => ({ remoteHead: vi.fn() }));
 vi.mock("../../src/runner/acp-stdio.js", () => ({ runAgent: vi.fn() }));
@@ -100,7 +100,7 @@ function harness(options: {
     assertQueueClaim: vi.fn(async () => undefined),
   };
   const provider = {
-    loadWorkItem: vi.fn(async () => issue()),
+    loadWorkItem: vi.fn(async () => approvedIssue()),
     loadReview: vi.fn(async () => options.review ?? reviewFor(current)),
     findOpenReviewByBranch: vi.fn(async () =>
       options.onBranchLookup ? options.onBranchLookup() : options.review ?? reviewFor(current)),
@@ -110,15 +110,17 @@ function harness(options: {
     })),
   };
   return {
-    current,
     queries,
     provider,
-    attempt,
-    store: { getJob: vi.fn(async () => current) },
-    providers: { get: () => provider },
-    worktrees: {
-      repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
-      fetchBase: vi.fn(async () => ({ sha, defaultBranch: "main" })),
+    input: {
+      job: current, binding: binding(), attempt,
+      store: { getJob: vi.fn(async () => current) } as never,
+      providers: { get: () => provider } as never,
+      loadItem: provider.loadWorkItem,
+      worktrees: {
+        repositoryDirectory: vi.fn(async () => "/private/repository-cache"),
+        fetchBase: vi.fn(async () => ({ sha, defaultBranch: "main" })),
+      } as never,
     },
   };
 }
@@ -126,12 +128,9 @@ function harness(options: {
 describe("verified bot branch selection", () => {
   it("selects a fresh implementation and loads its work item context once", async () => {
     const h = harness({});
-    const selected = await selectBranch({
-      job: h.current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    });
+    const selected = await selectBranch(h.input);
 
-    expect(selected).toMatchObject({ kind: "fresh", branch: branchFor(h.current), context: { review: null } });
+    expect(selected).toMatchObject({ kind: "fresh", branch: branchFor(h.input.job), context: { review: null } });
     expect(h.provider.loadWorkItem).toHaveBeenCalledOnce();
     expect(h.provider.loadReview).not.toHaveBeenCalled();
     expect(h.queries.some(sql => sql.includes("pending_bot_branches"))).toBe(true);
@@ -142,10 +141,7 @@ describe("verified bot branch selection", () => {
     const review = reviewFor(current);
     const h = harness({ current, link: workLink(current), review });
 
-    const selected = await selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    });
+    const selected = await selectBranch(h.input);
 
     expect(selected).toMatchObject({ kind: "linked", link: workLink(current), review });
     expect(h.provider.findOpenReviewByBranch).toHaveBeenCalledWith(source, branchFor(current));
@@ -161,10 +157,7 @@ describe("verified bot branch selection", () => {
     const review = reviewFor(current);
     const h = harness({ current, link: workLink(current), review });
 
-    await expect(selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    })).resolves.toMatchObject({ kind: "linked", link: { reviewIid: 13 }, review });
+    await expect(selectBranch(h.input)).resolves.toMatchObject({ kind: "linked", link: { reviewIid: 13 }, review });
     expect(h.provider.loadWorkItem).toHaveBeenCalledOnce();
     expect(h.provider.loadReview).toHaveBeenCalledOnce();
   });
@@ -177,10 +170,7 @@ describe("verified bot branch selection", () => {
     const review = reviewFor(current);
     const h = harness({ current, link, review });
 
-    await expect(selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    })).resolves.toMatchObject({
+    await expect(selectBranch(h.input)).resolves.toMatchObject({
       kind: "linked", link: { targetBranch: null, confirmedSha: null }, review,
     });
     expect(h.provider.loadWorkItem).toHaveBeenCalledOnce();
@@ -197,10 +187,7 @@ describe("verified bot branch selection", () => {
       current, link: workLink(current), review: reviewFor(current, reviewChange),
     });
 
-    await expect(selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    })).rejects.toMatchObject({ code });
+    await expect(selectBranch(h.input)).rejects.toMatchObject({ code });
     expect(h.provider.loadWorkItem).not.toHaveBeenCalled();
     expect(h.queries.some(sql => sql.includes("pending_bot_branches"))).toBe(false);
   });
@@ -212,10 +199,7 @@ describe("verified bot branch selection", () => {
       pending: pendingBranch(current),
     });
 
-    await expect(selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    })).rejects.toMatchObject({ code: "LINKED_BRANCH_UNVERIFIED" });
+    await expect(selectBranch(h.input)).rejects.toMatchObject({ code: "LINKED_BRANCH_UNVERIFIED" });
     expect(h.provider.findOpenReviewByBranch).not.toHaveBeenCalled();
     expect(h.queries.some(sql => sql.includes("pending_bot_branches"))).toBe(false);
   });
@@ -227,10 +211,7 @@ describe("verified bot branch selection", () => {
       onBranchLookup: async () => { throw new ReviewBranchConflict(); },
     });
 
-    await expect(selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    })).rejects.toMatchObject({ code: "WORK_LINK_CONFLICT" });
+    await expect(selectBranch(h.input)).rejects.toMatchObject({ code: "WORK_LINK_CONFLICT" });
     expect(h.queries.some(sql => sql.includes("pending_bot_branches"))).toBe(false);
   });
 
@@ -241,10 +222,7 @@ describe("verified bot branch selection", () => {
     const h = harness({ current, pending, review });
     vi.mocked(remoteHead).mockResolvedValue(sha);
 
-    const selected = await selectBranch({
-      job: current, binding: binding(), providers: h.providers as never,
-      store: h.store as never, attempt: h.attempt, worktrees: h.worktrees as never,
-    });
+    const selected = await selectBranch(h.input);
 
     expect(selected).toMatchObject({
       kind: "pending",

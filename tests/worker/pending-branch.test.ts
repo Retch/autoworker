@@ -5,7 +5,7 @@ import {
 } from "../../src/db/publication.js";
 import { repositoryKey as canonicalRepositoryKey, resolveConfig, type ResolvedBinding } from "../../src/config/resolve.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
-import type { SourceConfig } from "../../src/config/schema.js";
+import { DEFAULT_LIMITS, type SourceConfig } from "../../src/config/schema.js";
 import { ReviewBranchConflict, type Review } from "../../src/providers/contracts.js";
 import { verifyPendingBotBranch } from "../../src/worker/pending-branch.js";
 import { commitChanges, pushCandidate, remoteHead } from "../../src/worker/git.js";
@@ -434,9 +434,9 @@ describe("durable pending bot-branch ownership", () => {
     })).rejects.toBe(outage);
   });
 
-  it("revokes admission when the fresh approval's live label has been withdrawn", async () => {
+  function withdrawnApproval(beforeResponse?: () => Promise<void>) {
     const revision = "c".repeat(40);
-    const currentJob = job({ configRevision: revision });
+    const currentJob = job({ configRevision: revision, state: "running" });
     const approvalBinding = {
       ...binding,
       workflow: {
@@ -469,18 +469,13 @@ describe("durable pending bot-branch ownership", () => {
       })),
     };
     const provider = {
-      loadWorkItem: vi.fn(async () => ({
-        ref: {
-          kind: "work_item" as const,
-          sourceId: source.id,
-          projectId: source.projectId,
-          iid: currentJob.workItemIid,
-        },
-        state: "open" as const,
-        labels: [],
-        title: "Current item",
-        description: "Current description",
-      })),
+      loadWorkItem: vi.fn(async () => {
+        await beforeResponse?.();
+        return {
+          ref: { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid },
+          state: "open", labels: [], title: "Current item", description: "Current description",
+        };
+      }),
     };
     const control = new RunControl(
       store as never,
@@ -496,6 +491,11 @@ describe("durable pending bot-branch ownership", () => {
       assertQueueClaim: vi.fn(async () => undefined),
     };
 
+    return { currentJob, control, attempt, provider, executeSql };
+  }
+
+  it("revokes admission when the fresh approval's live label has been withdrawn", async () => {
+    const { currentJob, control, attempt, provider, executeSql } = withdrawnApproval();
     await expect(control.assertWriteAllowed({ ...attempt, effect: "repository" }))
       .rejects.toMatchObject({ code: "APPROVAL_REVOKED" });
 
@@ -505,6 +505,26 @@ describe("durable pending bot-branch ownership", () => {
     expect(executeSql.mock.calls.some(([sql]) => sql.includes("INSERT INTO autoworker.approval_withdrawals"))).toBe(true);
     expect(executeSql.mock.calls.some(([sql]) => sql.includes("UPDATE autoworker.approval_generations"))).toBe(true);
     expect(attempt.assertQueueClaim).not.toHaveBeenCalled();
+  });
+
+  it("persists a withdrawal returned by an in-flight poll while the monitor stops", async () => {
+    const started = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<void>();
+    const { control, attempt, executeSql, currentJob } = withdrawnApproval(() => {
+      started.resolve();
+      return response.promise;
+    });
+    const monitor = control.monitor(attempt, "repository", { ...DEFAULT_LIMITS, approvalPollSeconds: 0.001 });
+    await started.promise;
+    const stopping = monitor.stop();
+    response.resolve();
+    await stopping;
+
+    expect(executeSql).toHaveBeenCalledWith(
+      expect.stringContaining("UPDATE autoworker.approval_generations"),
+      expect.arrayContaining([currentJob.approvalId, "APPROVAL_NOT_LIVE"]),
+    );
+    expect(attempt.signal.aborted).toBe(false);
   });
 
   it("never resumes an already cancelled job or reuses its approval", async () => {
@@ -615,8 +635,8 @@ describe("durable pending bot-branch ownership", () => {
       })),
       findOpenReviewByBranch: vi.fn(async () => null),
       loadWorkItem: vi.fn(async () => ({
-        ref: { kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid },
-        state: "open",
+        ref: { kind: "work_item" as const, sourceId: source.id, projectId: source.projectId, iid: currentJob.workItemIid },
+        state: "open" as const,
         labels: ["agent:ready"],
         title: "Current item",
         description: "Current description",
@@ -656,7 +676,9 @@ describe("durable pending bot-branch ownership", () => {
     vi.mocked(commitChanges).mockResolvedValue(null);
     vi.mocked(runCheck).mockResolvedValue(checkPass);
     vi.mocked(remoteHead).mockResolvedValue(shaA);
-    vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue(undefined as never);
+    vi.spyOn(worker.control, "assertWriteAllowed").mockResolvedValue({
+      job: currentJob, binding: checkBinding, approvedItem: await provider.loadWorkItem(),
+    });
     vi.spyOn(worker.control, "monitor").mockReturnValue({
       signal: new AbortController().signal,
       stop: vi.fn(async () => undefined),

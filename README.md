@@ -59,7 +59,9 @@ job becomes terminal immediately; a claimed or running job becomes
 `cancel_requested` until its runner stops and any submitted publication is
 reconciled. A live check that finds approval withdrawn revokes that generation
 even if a compatible configuration activates or the job is manually cancelled
-during the read. Other jobs sharing the approval are cancelled by the withdrawal.
+during the read. For coding jobs, the worker checks the issue snapshot used
+for the agent prompt and finishes any in-flight approval poll before ending
+preparation. Other jobs sharing the approval are cancelled by the withdrawal.
 An incompatible binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.

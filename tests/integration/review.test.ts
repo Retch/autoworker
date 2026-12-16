@@ -2,8 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig, repositoryKey } from "../../src/config/resolve.js";
 import { botBranch, type PublicationRecord } from "../../src/db/publication.js";
 import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
-import type { ReviewThread } from "../../src/providers/contracts.js";
-import { JobBlocked, loadTaskContext } from "../../src/worker/context.js";
+import type { ReviewThread, ThreadOperation, WorkItem } from "../../src/providers/contracts.js";
 import { RunWorker } from "../../src/worker/run.js";
 import { runAgent } from "../../src/runner/acp-stdio.js";
 import { RunnerError } from "../../src/runner/process.js";
@@ -37,10 +36,6 @@ vi.mock("../../src/worker/git.js", async importOriginal => {
   return { ...actual, commitChanges: vi.fn(), remoteHead: vi.fn() };
 });
 vi.mock("../../src/skills/lock.js", () => ({ prepareProfileSkills: vi.fn() }));
-vi.mock("../../src/worker/context.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../../src/worker/context.js")>();
-  return { ...actual, loadTaskContext: vi.fn() };
-});
 vi.mock("../../src/config/resolve.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../../src/config/resolve.js")>();
   return { ...actual, resolveConfig: vi.fn() };
@@ -74,6 +69,7 @@ interface ScenarioOptions {
   linked?: boolean;
   branchHead?: string | null;
   closedBeforeContext?: boolean;
+  contextItem?: WorkItem;
   cancelDuringRunner?: boolean;
   abortDuringRunner?: boolean;
   alreadyAnswered?: boolean;
@@ -118,6 +114,7 @@ async function runScenario(options: ScenarioOptions) {
     },
     workflow: workflow({
       id: "feedback",
+      approval: { label: "feedback:ready" },
       events: ["review.comment.created", "work_item.comment.created"],
       filters: [],
       action: { type: "handle_feedback", ...(options.check ? { check: options.check } : {}) },
@@ -179,14 +176,18 @@ async function runScenario(options: ScenarioOptions) {
     settlementTransaction: transaction,
     assertQueueClaim: vi.fn(async () => undefined),
   };
+  const selectedReview = options.review === undefined ? botReviewRecord : options.review;
   const provider = {
-    loadWorkItem: vi.fn(async () => approvedIssue()),
+    loadWorkItem: vi.fn(async () => options.contextItem ?? approvedIssue()),
+    loadReview: vi.fn(async () => options.closedBeforeContext ? { ...botReviewRecord, state: "closed" } : selectedReview),
     repositoryAccess: vi.fn(async () => ({ defaultBranch: "main", credential: {} })),
-    findOpenReviewByBranch: vi.fn(async () => options.review === undefined ? botReviewRecord : options.review),
-    findOrReplyToThread: vi.fn(async () => options.alreadyAnswered
-      ? { kind: "reply" as const, note: originalNote }
-      : { kind: "reply_not_found" as const }),
+    findOpenReviewByBranch: vi.fn(async () => selectedReview),
+    findOrReplyToThread: vi.fn(async (_source, _ref, operation: ThreadOperation) => {
+      if (operation.kind === "load") return { kind: "thread", thread: originalThread, note: originalNote };
+      return options.alreadyAnswered ? { kind: "reply", note: originalNote } : { kind: "reply_not_found" };
+    }),
   };
+  if (currentJob.approvalId) provider.loadWorkItem.mockResolvedValueOnce(approvedIssue());
   const worktree = { jobId: currentJob.id, path: "/worker/jobs/checkout", runtimePath: "/worker/jobs", baseSha: sha };
   const worktrees = {
     repositoryDirectory: vi.fn(async () => "/worker/cache"),
@@ -199,18 +200,8 @@ async function runScenario(options: ScenarioOptions) {
     stageReply: vi.fn(async () => undefined),
   };
   const monitorController = new AbortController();
-  const selectedReview = options.review === undefined ? botReviewRecord : options.review;
-  const loadedContext = {
-    item: approvedIssue({ ref: { sourceId: source.id, projectId: source.projectId, kind: "work_item", iid: 11 } }),
-    review: selectedReview,
-    comment: isReviewAction ? { thread: originalThread, note: originalNote } : null,
-  };
   vi.mocked(resolveConfig).mockReturnValue(resolvedConfig([implementation, feedback]));
   vi.mocked(remoteHead).mockResolvedValue(options.branchHead === undefined ? sha : options.branchHead);
-  vi.mocked(loadTaskContext).mockResolvedValue(loadedContext as never);
-  if (options.closedBeforeContext) {
-    vi.mocked(loadTaskContext).mockRejectedValueOnce(new JobBlocked("REVIEW_CHANGED_OR_CLOSED"));
-  }
   vi.mocked(prepareProfileSkills).mockResolvedValue({ required: [], optional: [] } as never);
   vi.mocked(runAgent).mockImplementation(async () => {
     if (options.runnerError) throw options.runnerError;
@@ -282,7 +273,7 @@ describe("review worker orchestration", () => {
   });
 
   it("answers on the original review thread without committing or publishing a branch", async () => {
-    const state = await runScenario({ action: "reply" });
+    const state = await runScenario({ action: "reply", contextItem: approvedIssue({ labels: [] }) });
 
     expect(state.result).toBe("succeeded");
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ mode: "answer" }), expect.any(AbortSignal));
@@ -327,7 +318,7 @@ describe("review worker orchestration", () => {
     const state = await runScenario({ action, linked: true, branchHead });
     expect(state.result).toBe("needs_attention");
     expect(state.currentJob.reasonCode).toBe("REMOTE_BRANCH_CHANGED");
-    expect(state.provider.loadWorkItem).toHaveBeenCalledOnce();
+    expect(state.provider.loadWorkItem).toHaveBeenCalledTimes(2);
     expect(state.worktrees.fetchBase).toHaveBeenCalledWith(
       { source }, { reviewIid: botReviewRecord.ref.iid, expectedSha: sha },
     );
@@ -336,6 +327,19 @@ describe("review worker orchestration", () => {
     expect(runAgent).not.toHaveBeenCalled();
     expect(state.insertedIntent).toHaveLength(0);
     expect(publisherMock.resume).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["implement", "missing label", approvedIssue({ labels: [] })],
+    ["follow_up", "feedback label only", approvedIssue({ labels: ["feedback:ready"] })],
+    ["implement", "closed issue", approvedIssue({ state: "closed" })],
+  ] as const)("revokes %s on a %s in task context after admission", async (action, _reason, contextItem) => {
+    const state = await runScenario({ action, contextItem });
+    expect(state.result).toBe("cancelled");
+    expect(state.sqlCalls.some(sql => sql.includes("UPDATE autoworker.approval_generations"))).toBe(true);
+    expect(state.recordRunnerStarting).not.toHaveBeenCalled();
+    expect(runAgent).not.toHaveBeenCalled();
+    expect(state.insertedIntent).toHaveLength(0);
   });
 
   it("does not start a runner or publish when an open review has closed before context loading", async () => {

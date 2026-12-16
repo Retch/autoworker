@@ -1,7 +1,7 @@
 import { botBranch, findPendingBotBranch, findWorkLink, hasUnresolvedBranchPublication, inAttempt, type WorkLink } from "../db/publication.js";
 import type { AttemptRef, JobRecord, RuntimeStore } from "../db/store.js";
 import type { ResolvedBinding } from "../config/resolve.js";
-import { ReviewBranchConflict, type Review } from "../providers/contracts.js";
+import { ReviewBranchConflict, type Review, type WorkItem } from "../providers/contracts.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import { isBotReview } from "../workflows/review.js";
 import type { Worktrees } from "../runner/worktree.js";
@@ -20,6 +20,7 @@ export interface SelectBranchInput {
   store: RuntimeStore;
   attempt: AttemptRef;
   worktrees: Worktrees;
+  loadItem: () => Promise<WorkItem>;
 }
 
 export function assertLinkedIdentity(job: JobRecord, binding: ResolvedBinding, branch: string, link: WorkLink): void {
@@ -68,7 +69,7 @@ export async function selectBranch(input: SelectBranchInput): Promise<BranchSele
     }
     const discovered = await findUniqueOpenBotReview(binding, providers, branch, link.reviewIid);
     if (coding) assertConfirmedReview(link, discovered);
-    const context = await loadTaskContext(job, binding, providers, link);
+    const context = await loadTaskContext(job, binding, providers, link, await input.loadItem());
     const review = context.review;
     if (!review || review.ref.iid !== link.reviewIid) throw new JobBlocked("WORK_LINK_CONFLICT");
     if (coding) assertConfirmedReview(link, review);
@@ -90,10 +91,10 @@ export async function selectBranch(input: SelectBranchInput): Promise<BranchSele
   });
   if (pending) {
     const verified = await verifyPendingBotBranch({ job, binding, pending, providers, worktrees });
-    const context = await loadTaskContext(job, binding, providers, null, verified.review ?? undefined);
+    const context = await loadTaskContext(job, binding, providers, null, await input.loadItem(), verified.review ?? undefined);
     return { branch, context, kind: "pending", verified };
   }
 
-  const context = await loadTaskContext(job, binding, providers, null);
+  const context = await loadTaskContext(job, binding, providers, null, await input.loadItem());
   return { branch, context, kind: "fresh" };
 }

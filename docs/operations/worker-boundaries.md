@@ -51,7 +51,10 @@ pinned package are pending runtime verification.
   `attempt.ownership` for `RunControl` and attempt-owned transitions, and
   recheck the attempt ID when recording effects or outcomes.
   Do not force-restore active Autoworker jobs through pg-boss administration.
-- Use `assertWriteAllowed` for admission and polling. Commit publication intent
+- Use `assertWriteAllowed` for admission, coding context and polling. Use the
+  returned `approvedItem` for the coding prompt, including for follow-ups.
+  Stopping the monitor cancels its timers and waits for an in-flight approval
+  read to settle under the original attempt signal. Commit publication intent
   first, then use `guardedDispatch` for every push, draft creation, and reply.
   A zero-second approval delay changes scheduling only; it never skips the
   live check. Capture database `observedAt` before the provider read and do

@@ -69,14 +69,13 @@ export interface TaskContext {
 
 export async function loadTaskContext(
   job: JobRecord, binding: ResolvedBinding, providers: ProviderRegistry, link: WorkLink | null,
-  verifiedReview?: Review,
+  item: WorkItem, verifiedReview?: Review,
 ): Promise<TaskContext> {
   const branch = botBranch(job);
   if (job.action !== "implement" && (!link || link.reviewIid !== job.reviewIid)) {
     throw new JobBlocked("WORK_LINK_MISMATCH");
   }
   const itemTarget = itemRef(binding, job.workItemIid);
-  const item = await providers.get(binding.workItems.provider).loadWorkItem(binding.workItems, itemTarget);
   if (item.ref.sourceId !== itemTarget.sourceId || item.ref.projectId !== itemTarget.projectId || item.ref.iid !== itemTarget.iid) {
     throw new JobBlocked("WORK_ITEM_MISMATCH");
   }

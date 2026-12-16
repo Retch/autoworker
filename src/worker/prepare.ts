@@ -9,9 +9,9 @@ import { RunnerError } from "../runner/process.js";
 import type { Worktrees } from "../runner/worktree.js";
 import { prepareProfileSkills } from "../skills/lock.js";
 import { runCheck } from "./check.js";
-import { commentTarget, JobBlocked, replyMarker, taskPrompt } from "./context.js";
+import { commentTarget, itemRef, JobBlocked, replyMarker, taskPrompt } from "./context.js";
 import { selectBranch } from "./branch.js";
-import type { RunControl } from "./control.js";
+import { type RunControl, WriteDenied } from "./control.js";
 import { commitChanges, remoteHead } from "./git.js";
 import { verifyPendingBotBranch } from "./pending-branch.js";
 
@@ -46,6 +46,15 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
   try {
     const branchSelection = await selectBranch({
       job, binding, providers, store, attempt, worktrees,
+      loadItem: async () => {
+        if (!coding) {
+          const source = binding.workItems;
+          return providers.get(source.provider).loadWorkItem(source, itemRef(binding, job.workItemIid));
+        }
+        const { approvedItem } = await control.assertWriteAllowed({ ...attempt, effect: "repository" });
+        if (!approvedItem) throw new WriteDenied("APPROVAL_REVOKED");
+        return approvedItem;
+      },
     });
     const { branch, context } = branchSelection;
     const pending = branchSelection.kind === "pending" ? branchSelection.verified : null;
