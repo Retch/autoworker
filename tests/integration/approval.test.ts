@@ -275,10 +275,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(result.provider.draftWrites).toHaveLength(0);
   });
 
-  it("keeps manual cancellation local while a sibling waits for approval withdrawal", async () => {
-    const result = await schedule({});
-    const first = result.persisted[0];
-    if (!first) throw new Error("The approved run was not persisted.");
+  async function addWaitingSibling(jobId: string) {
     const { rows: [sibling] } = await database.pool.query<{ id: string }>(`
       INSERT INTO autoworker.jobs
         (id, delivery_id, approval_id, config_revision, binding_id, work_item_source_id,
@@ -287,8 +284,16 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
              work_item_project_key, work_item_iid, repository_source_id, repository_key, action, not_before
       FROM autoworker.jobs WHERE id = $1
       RETURNING id
-    `, [first.id, randomUUID()]);
+    `, [jobId, randomUUID()]);
     if (!sibling) throw new Error("The sibling approval job was not inserted.");
+    return sibling;
+  }
+
+  it("keeps manual cancellation local while a sibling waits for approval withdrawal", async () => {
+    const result = await schedule({});
+    const first = result.persisted[0];
+    if (!first) throw new Error("The approved run was not persisted.");
+    const sibling = await addWaitingSibling(first.id);
 
     const cancelled = await cancelJob(database.store, first.id);
     expect(cancelled).toMatchObject({
@@ -552,7 +557,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     expect(state.rows[0]).toMatchObject({ state: "cancel_requested", terminalAt: null });
   });
 
-  async function prepareRevisionChange() {
+  async function prepareGuardedRun() {
     const result = await schedule({});
     const run = result.persisted[0];
     if (!run) throw new Error("The approved run was not persisted.");
@@ -581,8 +586,32 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
     return { control, attempt, run, nextRevision, provider: result.provider, ref: result.event.workItem.ref };
   }
 
+  it("revokes the generation when manual cancellation wins during a negative live read", async () => {
+    const { control, attempt, run, provider, ref } = await prepareGuardedRun();
+    const sibling = await addWaitingSibling(run.id);
+    let cancelledAt: Date | null = null;
+    provider.loadWorkItem = async () => {
+      cancelledAt = (await cancelJob(database.store, run.id)).job.cancelRequestedAt;
+      return issue({ ref, labels: [] });
+    };
+    const preflight = vi.fn(async () => {});
+    const begin = vi.fn(async () => "submitted");
+    const dispatch = control.guardedDispatch({ ...attempt, effect: "repository" }, preflight);
+
+    await expect(dispatch(begin)).rejects.toMatchObject({ code: "RUN_CANCELLED" });
+    expect(preflight).not.toHaveBeenCalled();
+    expect(begin).not.toHaveBeenCalled();
+    expect(await database.store.getJob(run.id)).toMatchObject({
+      state: "cancel_requested", reasonCode: "MANUAL_CANCEL", cancelRequestedAt: cancelledAt,
+    });
+    expect(await database.store.getJob(sibling.id)).toMatchObject({
+      state: "cancelled", reasonCode: "APPROVAL_NOT_LIVE",
+    });
+    await expect(database.transaction(tx => database.store.getApproval(run.approvalId, tx))).resolves.toBeNull();
+  });
+
   it("revokes the observed approval even if a compatible revision activates during the live read", async () => {
-    const { control, attempt, run, nextRevision, provider, ref } = await prepareRevisionChange();
+    const { control, attempt, run, nextRevision, provider, ref } = await prepareGuardedRun();
     provider.loadWorkItem = async () => {
       await setActiveRevision(nextRevision);
       return issue({ ref, labels: [] });
@@ -601,7 +630,7 @@ describeDatabase("PostgreSQL approval scheduling and live authorization", () => 
   });
 
   it("rejects a compatible active-revision move made during preflight", async () => {
-    const { control, attempt, nextRevision } = await prepareRevisionChange();
+    const { control, attempt, nextRevision } = await prepareGuardedRun();
     const preflightStarted = Promise.withResolvers<void>();
     const releasePreflight = Promise.withResolvers<void>();
     const begin = vi.fn(async () => "submitted");

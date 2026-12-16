@@ -60,10 +60,14 @@ pinned package are pending runtime verification.
   observation. Recheck cancellation and the compatible active revision after
   preflight.
 - Independent admission without preflight uses the initial locked local check.
-  After a live read or preflight, rerun `checkLocal` in a final transaction,
-  requiring the exact initial revision only if preflight ran. A negative live
-  observation skips preflight and survives a compatible revision change. Apply
-  it only to its original generation and commit before raising `APPROVAL_REVOKED`.
+  After a positive live read or preflight, rerun `checkLocal` in a final
+  transaction, requiring the exact initial revision only if preflight ran.
+  A negative live observation skips preflight. Under the revision, item and job
+  locks, verify the attempt and revoke only the original, still-active generation.
+  A compatible revision change or manual cancellation during the read does not
+  discard the observation. Commit before raising `APPROVAL_REVOKED` or, if
+  cancellation won, `RUN_CANCELLED`. Preserve the first cancellation reason
+  and timestamp while cancelling other jobs that share the approval.
   For an allowed write, reassert the pg-boss claim and abort signal and invoke the prepared callback
   immediately. The callback starts `fetch` or spawns Git synchronously. Do not
   await its response promise inside the final transaction: the queue and

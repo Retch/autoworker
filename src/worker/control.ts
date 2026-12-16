@@ -186,38 +186,48 @@ export class RunControl {
       };
     });
 
-    let permitted = true;
-    let updatedAt: string | undefined;
     if (initial.approval) {
-      const source = initial.approval.binding.workItems;
+      const { binding, scope, id } = initial.approval;
+      const source = binding.workItems;
       const ref: WorkItemRef = {
         kind: "work_item", sourceId: source.id, projectId: source.projectId, iid: job.workItemIid,
       };
+      let permitted: boolean;
+      let updatedAt: string | undefined;
       try {
         const item = await this.providers.get(source.provider).loadWorkItem(source, ref);
-        permitted = liveApproval(item, ref, initial.approval.binding.workflow.approval.label);
+        permitted = liveApproval(item, ref, binding.workflow.approval.label);
         updatedAt = item.updatedAt;
       } catch {
         throw new WriteDenied("APPROVAL_CHECK_UNAVAILABLE");
       }
+      if (!permitted) {
+        // A cancelled job cannot write, but its observation still applies to sibling jobs.
+        const denial = await input.transaction<DenialCode>(async tx => {
+          await this.store.getActiveRevision(tx); // Keep the revision → item → job lock order.
+          await lockApprovalItem(tx, scope);
+          const current = await this.store.getJob(input.jobId, tx);
+          if (!current || current.attemptId !== input.attemptId || current.approvalId !== id) {
+            throw new WriteDenied("STALE_ATTEMPT");
+          }
+          const cancelled = current.state === "cancel_requested" || current.state === "cancelled";
+          if (!cancelled) this.checkAttempt(current, input);
+          if (await this.store.getApproval(id, tx)) {
+            await applyRevocation(tx, {
+              scope, approvalId: id, reason: "APPROVAL_NOT_LIVE", occurredAt: updatedAt, observedAt: initial.observedAt,
+            });
+          }
+          return cancelled ? "RUN_CANCELLED" : "APPROVAL_REVOKED";
+        });
+        throw new WriteDenied(denial);
+      }
     }
 
-    // A provider preflight is read-only but may be slow. Never run it after a
-    // negative live approval observation; the final local fence still runs.
-    if (permitted) await remotePreflight?.();
-    const checked = await input.transaction(async tx => {
-      const local = await checkLocal(tx, permitted && remotePreflight ? initial.revision : undefined);
-      if (!permitted && initial.approval) {
-        await applyRevocation(tx, {
-          scope: initial.approval.scope, approvalId: initial.approval.id,
-          reason: "APPROVAL_NOT_LIVE", occurredAt: updatedAt, observedAt: initial.observedAt,
-        });
-        return null;
-      }
+    await remotePreflight?.();
+    return input.transaction(async tx => {
+      const local = await checkLocal(tx, remotePreflight ? initial.revision : undefined);
       return dispatch(tx, local.permit);
     });
-    if (!checked) throw new WriteDenied("APPROVAL_REVOKED");
-    return checked;
   }
 
   /** Separate polling loops keep persisted cancellation responsive during slow provider reads. */

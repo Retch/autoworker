@@ -19,6 +19,7 @@ flowchart LR
     CHECK -->|"candidate and passed / failed / not_run"| W
     W -->|"save one publication intent before writes"| DB
     DB -->|"intent, cancellation state and verified branch owner before draft submission"| W
+    W -->|"live withdrawal: revoke the observed generation even during manual cancellation"| DB
     W -->|"final guard; non-forced push, draft MR, or thread reply"| API
     CANCEL["jobs cancel"] --> DB
     DB -->|"poll cancellation; deny new writes after withdrawal"| W
@@ -57,8 +58,9 @@ human review.
 job becomes terminal immediately; a claimed or running job becomes
 `cancel_requested` until its runner stops and any submitted publication is
 reconciled. A live check that finds approval withdrawn revokes that generation
-even if a compatible configuration activates during the read. An incompatible
-binding change cancels jobs affected by that binding. Re-approval
+even if a compatible configuration activates or the job is manually cancelled
+during the read. Other jobs sharing the approval are cancelled by the withdrawal.
+An incompatible binding change cancels jobs affected by that binding. Re-approval
 creates a new generation and never reactivates an earlier attempt. The first
 cancellation cause and request time are retained for operator reporting.
 Every write checks local authorization. Approval-dependent writes also require
