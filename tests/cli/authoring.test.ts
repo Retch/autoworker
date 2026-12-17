@@ -37,3 +37,21 @@ it("identifies a broken source slot, then validates and simulates the corrected 
     },
   });
 });
+
+it("simulates the optional description trigger on the original issue binding", () => {
+  using config = mkdtempDisposableSync(join(tmpdir(), "autoworker-description-"));
+  cpSync("examples/config", config.path, { recursive: true });
+  const command = ["workflow", "simulate", "--config", config.path, "--binding", "pilot-implement", "--event"];
+  const edit = "examples/events/gitlab-issue-description-changed.json";
+  expect(runCli([...command, edit])).toMatchObject({ winner: null, reasonCode: "NO_MATCHING_RULE" });
+
+  const file = join(config.path, "bindings/pilot-implement.yaml");
+  writeFileSync(file, readFileSync(file, "utf8").replace("# onDescriptionChange: true", "onDescriptionChange: true"));
+  expect(runCli([...command, "examples/events/gitlab-issue-opened.json"])).toMatchObject({
+    winner: { bindingId: "pilot-implement", grantsApproval: true },
+  });
+  expect(runCli([...command, edit])).toMatchObject({
+    winner: { bindingId: "pilot-implement", grantsApproval: false, approvalWaitSeconds: 30 },
+    liveChecks: "not_run",
+  });
+});

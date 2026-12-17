@@ -1,5 +1,7 @@
 id: pilot-implement
 workflow: implement
+# Uncomment to rerun this approved implementation on description edits.
+# onDescriptionChange: true
 slots:
   issues: pilot
   target: pilot

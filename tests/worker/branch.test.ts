@@ -8,7 +8,9 @@ import { selectBranch } from "../../src/worker/branch.js";
 import { assertConfirmedReview } from "../../src/worker/context.js";
 import { remoteHead } from "../../src/worker/git.js";
 import { RunWorker } from "../../src/worker/run.js";
-import { approvedIssue, binding, botReview, issue, job, source } from "../support/fixtures.js";
+import { approvalScope } from "../../src/workflows/approval.js";
+import { routeEvent } from "../../src/workflows/route.js";
+import { approvedIssue, binding, botReview, issue, job, normalizedEvent, resolvedConfig, source } from "../support/fixtures.js";
 
 vi.mock("../../src/worker/git.js", () => ({ remoteHead: vi.fn() }));
 vi.mock("../../src/runner/acp-stdio.js", () => ({ runAgent: vi.fn() }));
@@ -126,6 +128,31 @@ function harness(options: {
 }
 
 describe("verified bot branch selection", () => {
+  it("routes an approval and a later description edit to the same verified draft branch", async () => {
+    const owner = binding();
+    owner.binding.onDescriptionChange = true;
+    const config = resolvedConfig([owner]);
+    const approval = routeEvent(config, normalizedEvent({ type: "work_item.updated" }));
+    if (approval.kind !== "matched" || !approval.grantsApproval) throw new Error("Missing initial grant");
+    const initial = linkedJob(approvalScope(approval.binding, 11));
+    const link = workLink(initial, { implementationBindingId: initial.bindingId });
+    const review = reviewFor(initial);
+
+    const event = normalizedEvent({
+      type: "work_item.updated", labelsAdded: [],
+      workItem: { description: "Handle empty input" },
+      changes: { description: { previous: "Original", current: "Handle empty input" } },
+    });
+    const edit = routeEvent(config, event);
+    if (edit.kind !== "matched" || edit.grantsApproval) throw new Error("Missing edit route");
+    const current = linkedJob({ ...approvalScope(edit.binding, event.workItem.ref.iid), id: "edit-job" });
+    const h = harness({ current, link, review });
+    h.provider.loadWorkItem.mockResolvedValue(event.workItem);
+    await expect(selectBranch({ ...h.input, binding: edit.binding })).resolves.toMatchObject({
+      kind: "linked", branch: link.branch, review, context: { item: { description: "Handle empty input" } },
+    });
+  });
+
   it("selects a fresh implementation and loads its work item context once", async () => {
     const h = harness({});
     const selected = await selectBranch(h.input);

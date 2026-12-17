@@ -102,6 +102,30 @@ describe("V1 configuration regression coverage", () => {
     });
   });
 
+  it("opts one implementation binding into description edits without changing its workflow", () => {
+    const edit = pilotEvent();
+    edit.type = "work_item.updated";
+    edit.labelsAdded = [];
+    edit.changes = { description: { previous: null, current: edit.workItem.description } };
+    const file = "bindings/pilot.yaml";
+    const enabled = snapshot({ [file]: `${baseFiles.get(file)}onDescriptionChange: true\n` });
+    expect(routeEvent(snapshot(), edit)).toMatchObject({ kind: "ignored" });
+    expect(routeEvent(enabled, edit)).toMatchObject({
+      kind: "matched", binding: { binding: { id: "pilot" } }, grantsApproval: false,
+    });
+    expect(routeEvent(enabled, pilotEvent())).toMatchObject({ kind: "matched", grantsApproval: true });
+  });
+
+  it("rejects description triggers on workflows that cannot implement issue updates", () => {
+    const file = "bindings/pilot.yaml";
+    const value = snapshot({
+      [file]: `${baseFiles.get(file)}onDescriptionChange: true\n`,
+      "workflows/implement.yaml": baseFiles.get("workflows/implement.yaml")!.replace(", work_item.updated", ""),
+    });
+    expect(diagnosticFor(value, "DESCRIPTION_TRIGGER_NOT_SUPPORTED"))
+      .toMatchObject({ file, fieldPath: "/onDescriptionChange" });
+  });
+
   it("routes an issue-only five-file config with no skills or feedback files", async () => {
     const snapshot = await loadIssueOnlyExample();
     expect([...snapshot.files.keys()].sort()).toEqual([...issueOnlyFiles].sort());

@@ -2,7 +2,7 @@ import { repositoryKey, resolveConfig, type ResolvedBinding, type ResolvedConfig
 import type { ConfigSnapshot } from "../config/revisions.js";
 import type { SourceConfig } from "../config/schema.js";
 import type { NormalizedEvent } from "../providers/contracts.js";
-import { matchesChangedField, matchesFilter } from "./filters.js";
+import { descriptionChanged, matchesChangedField, matchesFilter } from "./filters.js";
 
 export type RoutingDecision =
   | { kind: "ignored"; reasonCode: "UNAUTHORIZED_ACTOR" | "NO_MATCHING_RULE" }
@@ -47,7 +47,8 @@ export function routeEvent(snapshot: ConfigSnapshot | ResolvedConfig, event: Nor
       const label = binding.workflow.approval.label;
       if (!("changes" in event) || event.workItem.state !== "open" || !event.workItem.labels.includes(label)) continue;
       grantsApproval = event.type === "work_item.created" || event.labelsAdded.includes(label);
-      if (!grantsApproval && !filters.some(filter => matchesChangedField(event, filter))) continue;
+      const descriptionEdit = binding.binding.onDescriptionChange && descriptionChanged(event);
+      if (!grantsApproval && !descriptionEdit && !filters.some(filter => matchesChangedField(event, filter))) continue;
     }
     return { kind: "matched", binding, action: binding.workflow.action, grantsApproval };
   }

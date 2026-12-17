@@ -39,6 +39,14 @@ export function matchesFilter(event: NormalizedEvent, filter: EventFilter): bool
   }
 }
 
+export function descriptionChanged(event: NormalizedEvent): boolean {
+  if (event.type !== "work_item.updated") return false;
+  const previous = at(event.changes, ["description", "previous"]);
+  const current = at(event.changes, ["description", "current"]);
+  return (typeof previous === "string" || previous === null) &&
+    (typeof current === "string" || current === null) && (previous ?? "") !== (current ?? "");
+}
+
 export function matchesChangedField(event: NormalizedEvent, filter: EventFilter): boolean {
   const keys = path(filter.path);
 
@@ -66,6 +74,7 @@ export function matchesChangedField(event: NormalizedEvent, filter: EventFilter)
   const field = keys[0] === "changes" ? keys[1]
     : keys[0] === "raw" && (keys[1] === "changes" || keys[1] === "object_attributes") ? keys[2]
     : keys[0] === "workItem" ? keys[1] : undefined;
+  if (field === "description") return descriptionChanged(event);
   if (!field || ["relative_position", "position", "updated_at", "updated_by_id", "last_edited_at",
     "last_edited_by_id", "state", "state_id"].includes(field)) return false;
   const change = at(event.changes, [field]);

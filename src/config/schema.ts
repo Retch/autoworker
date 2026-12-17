@@ -76,6 +76,7 @@ export interface BindingConfig {
   id: string;
   workflow: string;
   enabled?: boolean;
+  onDescriptionChange?: boolean;
   slots: Record<string, string>;
 }
 

@@ -441,6 +441,17 @@ with the marker intact. Cancellation and settled recovery skip further retries.
 | `LINKED_BRANCH_UNVERIFIED` | Prove historical Autoworker target and head from independent records or leave the review blocked. | A legacy link has no stored branch evidence; today's HEAD cannot establish its history. |
 | `RUNNER_STOP_UNCONFIRMED` | Replace the worker container, then inspect the retained checkout and job evidence. | The runner stop was not confirmed; the job has no reliable `runnerStoppedAt` and cleanup is not safe in the old container. |
 
+### Diagnose an ignored description edit
+
+Simulate the original approval and the edit. If different bindings win,
+disable the competing description rule and set `onDescriptionChange: true`
+on the original implementation binding. Simulation cannot check ownership or
+active grants. At dispatch, `IMPLEMENTATION_BINDING_MISMATCH` means the
+winning binding or issue source differs from the recorded branch owner.
+`NO_ACTIVE_APPROVAL` means the edit cannot reuse a grant. For
+`PENDING_BRANCH_REQUIRES_REAPPROVAL`, follow the recovery procedure below;
+an edit cannot reauthorize a confirmed push without a draft.
+
 ### Recover a confirmed branch without a draft MR
 
 A confirmed bot push can remain without a draft MR after a definitive draft

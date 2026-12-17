@@ -7,6 +7,11 @@
     "id": { "$ref": "#/definitions/id" },
     "workflow": { "$ref": "#/definitions/id" },
     "enabled": { "type": "boolean", "default": true },
+    "onDescriptionChange": {
+      "type": "boolean",
+      "default": false,
+      "description": "Run an approved implementation again when the issue description changes."
+    },
     "slots": {
       "type": "object",
       "propertyNames": { "$ref": "#/definitions/id" },

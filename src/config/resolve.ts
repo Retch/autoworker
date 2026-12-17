@@ -165,6 +165,11 @@ function analyze(snapshot: ConfigSnapshot): { diagnostics: ConfigDiagnostic[]; r
       add("WORKFLOW_NOT_FOUND", file, "/workflow", "The binding workflow does not exist.");
       continue;
     }
+    if (binding.onDescriptionChange &&
+        (workflow.action.type !== "implement" || !workflow.events.includes("work_item.updated"))) {
+      add("DESCRIPTION_TRIGGER_NOT_SUPPORTED", file, "/onDescriptionChange",
+        "Use an implement workflow that accepts work_item.updated.");
+    }
     for (const slot of new Set(Object.values(workflow.slots))) {
       if (!Object.hasOwn(binding.slots, slot)) {
         add("SLOT_REQUIRED", file, `/slots/${pointerSegment(slot)}`, "The binding must map this workflow slot.");

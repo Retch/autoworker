@@ -313,13 +313,56 @@ describe("work-item routing", () => {
     });
   });
 
-  it("enqueues an approved job for an explicitly configured real description edit", async () => {
-    const changeFilter: EventFilter = { path: "/changes/description", op: "exists" };
-    const binding = makeBinding("description-edit", { filters: [membershipFilter, changeFilter] });
+  it("requires a real description delta, authorized actor and matching filters on an opted-in binding", () => {
+    const binding = makeBinding("owner", {
+      filters: [{ path: "/workItem/labels", op: "contains", value: "pilot" }],
+    });
+    binding.binding.onDescriptionChange = true;
     const config = makeConfig(binding);
+    const edit = issueEvent("work_item.updated", {
+      workItem: { labels: ["pilot", "agent:ready"], description: "New" },
+      changes: { description: { previous: "Old", current: "New" } },
+    });
+    expect(routeEvent(config, edit)).toMatchObject({ kind: "matched", grantsApproval: false });
+    for (const changes of [
+      { title: { previous: "Old", current: "New" } },
+      { description: { previous: "New", current: "New" } },
+      { description: { current: "New" } },
+      { description: { previous: null, current: "" } },
+    ]) {
+      expect(routeEvent(config, { ...edit, changes })).toMatchObject({ kind: "ignored" });
+    }
+    for (const labels of [["agent:ready"], ["pilot"]]) {
+      expect(routeEvent(config, { ...edit, workItem: { ...edit.workItem, labels } })).toMatchObject({ kind: "ignored" });
+    }
+    expect(routeEvent(config, { ...edit, actor: { ...edit.actor, userId: 18 } }))
+      .toMatchObject({ kind: "ignored", reasonCode: "UNAUTHORIZED_ACTOR" });
+  });
+
+  it.each([
+    { scenario: "reuses the owner's grant", approval: true, owner: "implementation", reason: null },
+    { scenario: "cannot replace a revoked grant", approval: false, owner: "implementation", reason: "NO_ACTIVE_APPROVAL" },
+    { scenario: "cannot start without approval", approval: false, owner: null, reason: "NO_ACTIVE_APPROVAL" },
+    { scenario: "requires the live label", approval: true, owner: "implementation", withdrawn: true, reason: "APPROVAL_NOT_LIVE" },
+    { scenario: "does not reuse a pending push's grant", approval: true, owner: null, pending: true,
+      reason: "PENDING_BRANCH_REQUIRES_REAPPROVAL" },
+    { scenario: "rejects a competing edit binding", approval: true, owner: "implementation", competing: true,
+      reason: "IMPLEMENTATION_BINDING_MISMATCH" },
+    { scenario: "rejects a competing binding even with simultaneous label addition", approval: false,
+      owner: "implementation", competing: true, added: true, reason: "IMPLEMENTATION_BINDING_MISMATCH" },
+    { scenario: "with a simultaneous label addition grants approval once", approval: false, owner: null,
+      added: true, reason: null },
+    { scenario: "still supports a standalone legacy filter", approval: false, owner: null, competing: true, reason: null },
+  ])("a description edit $scenario", async ({ approval, owner, competing, pending, withdrawn, added, reason }) => {
+    const changeFilter: EventFilter = { path: "/changes/description", op: "exists" };
+    const binding = makeBinding();
+    binding.binding.onDescriptionChange = true;
+    const other = makeBinding("description-edit", { filters: [membershipFilter, changeFilter], priority: 101 });
+    const config = competing ? makeConfig(binding, other) : makeConfig(binding);
     const event = issueEvent("work_item.updated", {
       workItem: { description: "Changed description" },
       changes: { description: { previous: "Original description", current: "Changed description" } },
+      labelsAdded: added ? ["agent:ready"] : [],
     });
     routingMocks.loadAcceptedEvent.mockResolvedValue({
       config,
@@ -331,19 +374,22 @@ describe("work-item routing", () => {
           return { rows: [{ observedAt: "2026-12-01T10:02:00.000Z" }] };
         }
         if (sql.includes("SELECT 1 FROM autoworker.deliveries")) return { rows: [{}] };
+        if (sql.includes("FROM autoworker.work_links")) {
+          return { rows: owner ? [{ implementationBindingId: owner, workItemSourceId: source.id }] : [] };
+        }
+        if (sql.includes("FROM autoworker.pending_bot_branches") && pending) {
+          return { rows: [{
+            implementationBindingId: "implementation", workItemSourceId: source.id, workItemIid: "11",
+            confirmedApprovalId: "active-approval",
+          }] };
+        }
         if (sql.includes("SELECT id FROM autoworker.approval_generations")) {
-          return { rows: [{ id: "active-approval" }] };
+          return { rows: approval ? [{ id: "active-approval" }] : [] };
         }
         return { rows: [] };
       }),
     } as unknown as RuntimeTransaction;
-    const workItem = {
-      ref: event.workItem.ref,
-      state: "open" as const,
-      labels: ["agent:ready"],
-      title: "Work item",
-      description: "Changed description",
-    };
+    const workItem = { ...event.workItem, labels: withdrawn ? [] : event.workItem.labels };
     const providers = {
       get: vi.fn(() => ({ loadWorkItem: vi.fn(async () => workItem) })),
     };
@@ -360,13 +406,24 @@ describe("work-item routing", () => {
       now: () => new Date("2026-12-01T10:02:00Z"),
     });
 
-    await expect(handler(tx, delivery, new AbortController().signal)).resolves.toEqual({ state: "processed" });
+    const outcome = await handler(tx, delivery, new AbortController().signal);
+    if (reason) {
+      expect(outcome).toEqual({ state: "ignored", reasonCode: reason });
+      expect(store.insertJob).not.toHaveBeenCalled();
+      expect(queue.enqueueRun).not.toHaveBeenCalled();
+      return;
+    }
+    expect(outcome).toEqual({ state: "processed" });
     expect(store.insertJob).toHaveBeenCalledOnce();
     expect(queue.enqueueRun).toHaveBeenCalledOnce();
     expect(store.insertJob).toHaveBeenCalledWith(
       tx,
       delivery.id,
-      expect.objectContaining({ action: "implement", approvalId: "active-approval" }),
+      expect.objectContaining({
+        action: "implement", bindingId: competing ? "description-edit" : "implementation",
+        approvalId: approval ? "active-approval" : expect.any(String),
+        notBefore: new Date("2026-12-01T10:02:30Z"),
+      }),
     );
   });
 

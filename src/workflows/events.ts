@@ -1,5 +1,6 @@
 import { resolveConfig } from "../config/resolve.js";
 import type { ConfigRepository } from "../config/revisions.js";
+import { botBranch, findPendingBotBranch, findWorkLink } from "../db/publication.js";
 import type { RuntimeStore } from "../db/store.js";
 import type { ProviderRegistry } from "../providers/registry.js";
 import type { EventHandler, RuntimeQueue } from "../queue/pg-boss.js";
@@ -8,6 +9,7 @@ import {
   applyRevocation, approvalScope, beginApprovalObservation, bindingDeliveryIsCurrent, deliveryIsCurrent,
   findApproval, grantApproval, liveApproval, lockApprovalItem,
 } from "./approval.js";
+import { descriptionChanged } from "./filters.js";
 import { compatibleBinding, routeEvent } from "./route.js";
 import { enqueueReviewTask } from "./review.js";
 
@@ -52,12 +54,26 @@ export function createEventHandler(deps: EventDependencies): EventHandler {
       await applyRevocation(tx, { scope, reason: "APPROVAL_NOT_LIVE", observedAt, occurredAt: item.updatedAt });
       return { state: "ignored", reasonCode: "APPROVAL_NOT_LIVE" };
     }
-    const now = deps.now?.() ?? new Date();
-    // A configured relevant edit is also an authorized trigger, including for
-    // a separate binding that did not win the initial label event.
     const existing = route.grantsApproval ? undefined : await findApproval(tx, scope, undefined, event.occurredAt);
+    if (descriptionChanged(event)) {
+      const branch = botBranch(scope);
+      const owner = await findWorkLink(tx, scope.repositoryKey, { branch }) ??
+        await findPendingBotBranch(tx, scope.repositoryKey, branch);
+      if (owner && (owner.implementationBindingId !== scope.bindingId ||
+          owner.workItemSourceId !== scope.workItemSourceId)) {
+        return { state: "ignored", reasonCode: "IMPLEMENTATION_BINDING_MISMATCH" };
+      }
+      // Preserve standalone change filters, but never let a rerun replace a withdrawn grant.
+      if (!route.grantsApproval && !existing && (owner || binding.binding.onDescriptionChange)) {
+        return { state: "ignored", reasonCode: "NO_ACTIVE_APPROVAL" };
+      }
+      if (owner && "confirmedApprovalId" in owner && owner.confirmedApprovalId === existing) {
+        return { state: "ignored", reasonCode: "PENDING_BRANCH_REQUIRES_REAPPROVAL" };
+      }
+    }
     const approvalId = existing ?? await grantApproval(tx, scope, config.revision, event.occurredAt);
     if (!approvalId) return { state: "ignored", reasonCode: "NO_NEW_APPROVAL" };
+    const now = deps.now?.() ?? new Date();
     const notBefore = new Date(now.getTime() + binding.approvalWaitSeconds * 1000);
     const job = await deps.store.insertJob(tx, delivery.id, {
       ...scope, approvalId, repositorySourceId: binding.repository.id, notBefore, action: "implement",

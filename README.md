@@ -8,7 +8,8 @@ flowchart LR
     IN -->|"authenticate, deduplicate, persist delivery + event job atomically"| DB[("PostgreSQL: inbox, queues, approvals, jobs, publication")]
     IN -->|"authenticated withdrawal in the ingress transaction"| DB
     DB -->|"event queue"| EVT["Dispatcher: normalize, route, check live approval"]
-    EVT -->|"approval generation + run job transactionally"| DB
+    EVT -->|"description edit: check branch owner and active approval"| DB
+    EVT -->|"grant or reuse approval + queue one run transactionally"| DB
     EVT -->|"read-only approval and comment lookup"| API["GitLab provider boundary<br/>REST + Git HTTPS"]
     API -->|"current provider state"| EVT
     DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
@@ -157,6 +158,36 @@ addition filter:
 
 These are separate examples; the second does not require the first filter.
 
+**Description edits.** To rerun an approved implementation when an authorized
+person edits the issue description, opt in on the **same binding** that handles
+the initial approval. For example, in `bindings/pilot-implement.yaml`:
+
+```yaml
+id: pilot-implement
+workflow: implement
+onDescriptionChange: true
+slots:
+  issues: pilot
+  target: pilot
+```
+
+The option defaults to `false` and requires an `implement` workflow with
+`work_item.updated`. All workflow filters still apply. The trigger requires
+different previous and current descriptions, an open issue with the live
+approval label, and an active approval for this binding. Each edit gets its
+own delay and reuses the verified draft MR branch when linked. Adding the
+approval label and editing together creates at most one job.
+
+If a separate `/changes/description` filter was meant to update the same MR,
+disable that binding and enable the option on the original binding. Keep its
+ID and workflow. Moving the filter itself would make the description change
+mandatory even for initial approval. Existing standalone filters still work
+for unowned branches. A competing winner cannot take over a linked or pending
+branch; the dispatcher ignores the edit without trying a lower priority rule.
+Simulate both [approval](examples/events/gitlab-issue-opened.json) and
+[edit](examples/events/gitlab-issue-description-changed.json) and check that
+the same binding wins.
+
 **Internal GitLab notes.** Autoworker V1 ignores internal GitLab notes on issues and merge requests. Internal notes never trigger workflows, are excluded from agent context, and receive no automated replies. This also applies to internal notes written by authorized users. Public comments in the same discussion remain eligible for normal processing.
 
 ## Author configuration
@@ -187,8 +218,8 @@ The runner is pinned to `@opencode/cli@2.5.1`; keep that pin. The example
 source, project, webhook mode, bot, actor, secret references, and model are
 illustrative. Replace the GitLab origin and project, webhook mode, bot and
 authorized actor IDs, secret references, and model with values provisioned for
-your pilot before review and activation. Example IDs route only the included
-sanitized event. Keep the issue/work-item source role (`issues`) and target
+your pilot before review and activation. Example IDs match the included
+sanitized events. Keep the issue/work-item source role (`issues`) and target
 repository role (`target`) mapped explicitly in the binding, even when both
 roles point to the same GitLab project.
 
@@ -318,7 +349,9 @@ The unit/provider suites use sanitized payloads, the local fake provider, and
 controlled HTTP responses. They do not call a live GitLab instance, use real
 credentials, or make real model requests. `tests/workflows/routing.test.ts`
 compares GitLab and fake-provider routing for approval and unrelated label
-additions using the same workflow. The fake is available only in tests.
+additions using the same workflow. `tests/worker/branch.test.ts` routes an
+approval and a later description edit through linked branch selection.
+The fake is available only in tests.
 The `tests/integration/review.test.ts` regression suite is also database-independent
 and remains active without a test database URL.
 

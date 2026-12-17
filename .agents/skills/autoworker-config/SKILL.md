@@ -9,7 +9,11 @@ description: Author and review Autoworker V1 GitLab configuration in Git. Use fo
    and `examples/config/`: `implement` handles approved issues without
    feedback. Add the example feedback profile/workflow/binding only
    when issue or merge-request comments are in scope. Read the relevant
-   documents in `schemas/v1/` before adding fields.
+   documents in `schemas/v1/` before adding fields. For description reruns,
+   set `onDescriptionChange: true` on the original implementation binding
+   (default off). Its workflow must accept `work_item.updated`; all filters
+   still apply. Remove a competing edit-only binding rather than moving its
+   `/changes/description` filter onto the approval workflow.
 2. Keep the runner pinned to `@opencode/cli@2.5.1`. Reuse IDs and match
    filenames to IDs. Map both the work-item (`issues`) and repository
    (`target`) slots explicitly, even when both use one GitLab project. Verify
@@ -44,8 +48,10 @@ description: Author and review Autoworker V1 GitLab configuration in Git. Use fo
    Adapt the payload to the intended project and actor. Check
    `requestedBinding`, then verify the `winner`'s binding, action, explicit
    target and approval delay. For an ignored event, inspect
-   `reasonCode`. Simulation does not test live approval or produce GitLab
-   effects.
+   `reasonCode`. For description reruns, repeat with
+   `examples/events/gitlab-issue-description-changed.json`: the same binding
+   should win with `grantsApproval: false`. Simulation does not test live
+   approval or branch ownership, or produce GitLab effects.
 6. Review `config diff` and the Git diff for all supporting files.
    Explain routing, authorization, target, and which events
    matched or were ignored. Validate/simulate the working tree during authoring,
