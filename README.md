@@ -282,8 +282,10 @@ env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run build
 
 The unit/provider suites use sanitized payloads, the local fake provider, and
 controlled HTTP responses. They do not call a live GitLab instance, use real
-credentials, or make real model requests. The
-`tests/integration/review.test.ts` regression suite is also database-independent
+credentials, or make real model requests. `tests/workflows/routing.test.ts`
+compares GitLab and fake-provider routing for approval and unrelated label
+additions using the same workflow. The fake is available only in tests.
+The `tests/integration/review.test.ts` regression suite is also database-independent
 and remains active without a test database URL.
 
 The six PostgreSQL-backed test files use the real runtime migrations and

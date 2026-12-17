@@ -90,6 +90,8 @@ For the pilot, restrict direct access to the shared configuration repository to 
 
 ## Release gate
 
+Once a second production adapter is available, switch a compatible workflow from GitLab to that provider by changing only its YAML binding to use preconfigured sources. Verify that equivalent events select the same action and the target specified by each binding.
+
 Run the same end-to-end scenarios on all three providers: approve a work item, publish a reviewable MR or PR, apply a follow-up from a comment, and stop a write job by withdrawing approval. Interrupt a worker after its push and verify that recovery does not create a duplicate review. Confirm that GitLab's V1 behavior and the agent-facing CLI still pass their acceptance scenarios.
 
 Run the browser and API access checks with different project memberships, mixed roles, and a membership revoked while a session is active. Verify that only authorized users see project data and that cancellations are attributable to the authenticated user.

@@ -4,11 +4,13 @@ import type { ConfigRepository, ConfigSnapshot } from "../../src/config/revision
 import type { EventFilter, SourceConfig, WorkflowConfig } from "../../src/config/schema.js";
 import type { InboxDelivery, RuntimeTransaction } from "../../src/db/store.js";
 import type { NormalizedEvent } from "../../src/providers/contracts.js";
+import { GitLabAdapter } from "../../src/providers/gitlab/adapter.js";
 import type { ResolvedBinding, ResolvedConfig } from "../../src/config/resolve.js";
 import { simulate } from "../../src/cli/simulate.js";
 import { createEventHandler } from "../../src/workflows/events.js";
 import { approvalScope, findApproval, grantApproval, revokeFromAuthenticatedEvent } from "../../src/workflows/approval.js";
 import { routeEvent } from "../../src/workflows/route.js";
+import { FakeProvider } from "../support/fake-provider.js";
 import { resolvedConfig } from "../support/fixtures.js";
 
 const routingMocks = vi.hoisted(() => ({
@@ -158,6 +160,39 @@ beforeEach(() => {
 });
 
 describe("work-item routing", () => {
+  it.each([
+    {
+      added: "agent:ready", previous: "priority:high",
+      expected: {
+        kind: "matched", binding: { binding: { id: "implementation" } },
+        action: { type: "implement" }, grantsApproval: true,
+      },
+    },
+    {
+      added: "priority:high", previous: "agent:ready",
+      expected: { kind: "ignored", reasonCode: "NO_MATCHING_RULE" },
+    },
+  ])("routes the same workflow through GitLab and the fake provider when adding $added", ({ added, previous, expected }) => {
+    const config = makeConfig(makeBinding());
+    const labels = ["agent:ready", "priority:high"];
+    const gitlab = new GitLabAdapter().normalizeEvent(source, {
+      object_kind: "issue", project_id: source.projectId, user: { id: 17 },
+      object_attributes: { action: "update", iid: 11, state: "opened", title: "Work item" },
+      changes: { labels: { previous: [{ title: previous }], current: labels.map(title => ({ title })) } },
+    });
+    const fake = new FakeProvider();
+    fake.setNormalization("label-update", {
+      kind: "event",
+      event: issueEvent("work_item.updated", { workItem: { labels }, labelsAdded: [added] }),
+    });
+    const simulated = fake.normalizeEvent(source, { fakeCase: "label-update" });
+    if (gitlab.kind !== "event" || simulated.kind !== "event") throw new Error("Expected two normalized issue events.");
+
+    const decision = routeEvent(config, gitlab.event);
+    expect(decision).toMatchObject(expected);
+    expect(routeEvent(config, simulated.event)).toEqual(decision);
+  });
+
   it("routes an authorized creation that already has the approval label", () => {
     const binding = makeBinding();
     const result = routeEvent(makeConfig(binding), issueEvent("work_item.created"));
