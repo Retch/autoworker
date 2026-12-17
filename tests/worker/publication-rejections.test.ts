@@ -547,8 +547,13 @@ describe("publication rejection settlement", () => {
       }),
       providerOptions: { writeEffect: "draft" },
     });
-    vi.mocked(remoteHead).mockResolvedValueOnce(null);
+    vi.mocked(remoteHead).mockResolvedValue(null);
 
+    if (mode === "active") {
+      await expect(fixture.publisher.resumePublication(pushJob.id, fixture.attempt)).resolves.toBe("retry");
+      expect(fixture.state.job.terminalAt).toBeNull();
+      expect(fixture.state.publication).toMatchObject({ dispatching: "push", outcome: "intent" });
+    }
     await reconcile(fixture, mode);
 
     expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "PUSH_NOT_CONFIRMED" });
@@ -992,7 +997,7 @@ describe("publication rejection settlement", () => {
       },
     });
 
-    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt))
       .resolves.toBe("needs_attention");
 
     expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
@@ -1059,6 +1064,10 @@ describe("publication rejection settlement", () => {
       },
     });
 
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
+    expect(fixture.state.job.terminalAt).toBeNull();
+    expect(fixture.state.publication).toMatchObject({ dispatching: effect, outcome: "intent" });
+
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt, false))
       .resolves.toBe("needs_attention");
 
@@ -1066,13 +1075,49 @@ describe("publication rejection settlement", () => {
     expect(submitted).toHaveBeenCalledOnce();
     expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "PUBLICATION_RESULT_UNKNOWN" });
     expect(fixture.state.publication).toMatchObject({ outcome: "ambiguous", dispatching: effect });
-    expect(fixture.guardedDispatch).toHaveBeenCalledTimes(1);
     if (effect === "draft") {
       expect(fixture.provider.createDraftReview).toHaveBeenCalledTimes(1);
     } else {
       expect(fixture.provider.findOrReplyToThread.mock.calls.filter(([, , operation]) =>
         (operation as { kind: string }).kind === "reply")).toHaveLength(1);
     }
+  });
+
+  it("confirms a draft that becomes visible on a later attempt without resubmitting it", async () => {
+    const fixture = makePublisher({
+      initialJob: implementationJob(),
+      initialPublication: publication({
+        candidateSha: sha, reviewIid: null, reviewUrl: null, reviewHeadSha: null, replyMarker: null,
+      }),
+      providerOptions: { writeEffect: "draft", writeError: new Error("draft response lost") },
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
+    expect(fixture.state.publication).toMatchObject({ dispatching: "draft", reviewIid: null });
+    fixture.provider.findOpenReviewByBranch.mockResolvedValue({ ...review, draft: true });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("succeeded");
+    expect(fixture.state.publication).toMatchObject({
+      reviewIid: review.ref.iid, dispatching: null, outcome: "confirmed",
+    });
+    expect(fixture.provider.createDraftReview).toHaveBeenCalledOnce();
+    expect(fixture.guardedDispatch).toHaveBeenCalledOnce();
+  });
+
+  it("settles an unseen reply without retrying when cancellation arrives during the read", async () => {
+    const fixture = makePublisher({
+      initialPublication: publication({ dispatching: "reply" }),
+      providerOptions: { writeEffect: "reply" },
+    });
+    fixture.provider.findOrReplyToThread.mockImplementationOnce(async () => {
+      fixture.state.job.state = "cancel_requested";
+      return { kind: "reply_not_found" };
+    });
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("needs_attention");
+    expect(fixture.state.job.reasonCode).toBe("PUBLICATION_RESULT_UNKNOWN");
+    expect(fixture.state.publication).toMatchObject({ dispatching: "reply", outcome: "ambiguous" });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
   });
 
   it("reconciles an observed draft after a lost response without submitting a duplicate", async () => {

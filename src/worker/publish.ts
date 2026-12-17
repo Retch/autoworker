@@ -347,7 +347,8 @@ export class Publisher {
       if (conflict) return this.finish(attempt, "needs_attention", conflict, "conflict");
       if (publication.dispatching) {
         const observation = await this.observeArmed(job, publication);
-        if (observation.kind === "unavailable" && allowRetry &&
+        // A successful read can lag behind a write. Keep the marker so the next attempt only observes it.
+        if (allowRetry && (observation.kind === "unavailable" || observation.kind === "unknown") &&
             (await read()).job.state !== "cancel_requested") return "retry";
         const settled = await inAttempt(
           this.deps.store, attempt, (tx, owned) => this.settleObservation(tx, owned, observation), "settlement",

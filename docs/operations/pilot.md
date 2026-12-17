@@ -369,6 +369,14 @@ repository fenced. Never clear an unresolved marker without checking the
 authoritative GitLab branch, MR, or reply state and using an authorized
 administrative repair.
 
+While `publication.dispatching` is set, the worker checks GitLab again if a
+read fails or the write is not yet visible. With the full pg-boss retry budget,
+the first check can be followed by three more, with backoff delays of 5–10,
+10–20 and 20–40 seconds plus queue and processing time. Earlier retries for
+the same job reduce that budget. The worker never resubmits the uncertain
+write. If the last check is inconclusive, the job enters `needs_attention`
+with the marker intact. Cancellation and settled recovery skip further retries.
+
 | Durable evidence or reason | Next action | Operator reason |
 | --- | --- | --- |
 | `PUBLICATION_NOT_DISPATCHED`; candidate exists but no push is confirmed | Verify the expected branch state and job evidence before authorizing any new attempt. | A settled job cannot start its queued push. |

@@ -23,6 +23,7 @@ flowchart LR
     W -->|"live withdrawal: revoke the observed generation even during manual cancellation"| DB
     W -->|"check required live approval before and after remote preflight"| API
     W -->|"guard each write; confirm any required push before draft or thread reply"| API
+    W -->|"unavailable or inconclusive read: keep the marker and retry via the run queue"| DB
     CANCEL["jobs cancel"] --> DB
     DB -->|"poll cancellation; deny new writes after withdrawal"| W
     W -->|"startup / periodic settled recovery"| REC["Worker reconciliation"]
@@ -425,6 +426,12 @@ Schedule `worker.reconcile(queue, cursor)` in the credentialed worker and follow
 that can still be retried. It checks GitLab for effects left by expired or
 settled jobs without dispatching more writes. The dispatcher sweeps pending
 webhook events independently.
+
+If a push, draft or reply has an uncertain outcome, the worker checks GitLab
+without repeating the write. A failed read or a result that is not yet visible
+uses the run's remaining pg-boss retries (up to three). The repository stays
+blocked until the worker confirms the effect or an operator resolves it.
+Cancellation and settled recovery do not schedule more attempts.
 
 A confirmed push without its required draft merge request is incomplete, not
 successful: active work may proceed to the draft only while still authorized;

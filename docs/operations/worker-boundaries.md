@@ -141,8 +141,11 @@ restores the original paths so filtering cannot publish deletions.
   inaccessible to their UID, and changes made by the check are not published.
 - An armed write whose response was lost is never replayed just because a read
   finds no effect. Check the authoritative branch, matching bot MR, or
-  bot-authored reply marker. Persist anything observed even if cancellation
-  is pending. If ownership is verified but the matching MR has a different
+  bot-authored reply marker. If the read fails or cannot confirm the effect,
+  keep `dispatching` set and return `retry` while the run has retries left.
+  Recheck cancellation after the read: a pending cancellation or settled
+  queue job requires immediate settlement instead. Persist anything observed
+  even if cancellation is pending. If ownership is verified but the matching MR has a different
   head than the confirmed push, record its IID and observed head,
   report `DRAFT_HEAD_CHANGED`, and leave the MR unlinked. GitLab has no atomic
   operation spanning approval, MR state, note state, and Git ref state.
