@@ -236,8 +236,9 @@ The CLI accepts global `--config <directory>`, `--output json|text`,
 accepts `--revision`; `workflow export` requires a full `--revision` SHA and a
 workflow ID; `jobs list` accepts `--before`, `jobs get` and `jobs cancel`
 require a job ID, and `jobs wait` requires a job ID and whole-number
-`--timeout` from 0 through 86400 seconds. An expired wait exits with status 3
-without cancelling the job. `doctor` accepts `--revision`.
+`--timeout` from 0 through 86400 seconds. A timeout of `0` checks the job once.
+An expired wait reports `WAIT_TIMEOUT` and exits with status 3 without
+cancelling the job. `doctor` accepts `--revision`.
 
 Pass `--config <config-checkout>` to point configuration commands at the
 separate configuration repository. `config validate` and `workflow simulate` read its
@@ -283,10 +284,13 @@ env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run typecheck
 
 To run just the CLI tests, use
 `env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test -- tests/cli`.
-They launch the compiled CLI as a separate process and check exit statuses,
-JSON on stdout and empty stderr. Validation and simulation run with Node.js
+The authoring and configuration tests launch the compiled CLI as a separate
+process and check exit statuses, JSON on stdout and empty stderr.
+Validation and simulation run with Node.js
 permissions denying network access, writes and child processes. Diff and
-export use temporary local Git repositories.
+export use temporary local Git repositories. The `jobs wait` tests run the CLI
+in Vitest with a mocked database pool and fake timers. They check timeouts
+without writes, job completion and invalid arguments without PostgreSQL.
 
 The unit/provider suites use sanitized payloads, the local fake provider, and
 controlled HTTP responses. They do not call a live GitLab instance, use real
