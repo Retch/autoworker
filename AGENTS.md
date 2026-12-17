@@ -86,4 +86,4 @@ when writing or reviewing V1 configuration.
 
 ## Commit messages
 
-Use Conventional Commits for all commit messages.
+Write all commit messages in English and follow Conventional Commits.
