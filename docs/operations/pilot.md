@@ -113,7 +113,8 @@ One file holds one secret value; use the precise reference as its basename:
 - `secrets/worker-gitlab/PILOT_GITLAB_BOT_PAT`: PAT of the configured GitLab
   bot, kept out of the ACP subprocess. Classic PATs use `api`. For fine-grained
   PATs, provision `User: Read`, project read, work item and merge request read
-  and required create permissions, plus `Code: Download` and `Push` as
+  and required create permissions, plus `Code: Download` on every target
+  and `Code: Push` for code publication as
   described in the [README](../../README.md#gitlab-pat-trust).
 - `secrets/webhooks/PILOT_GITLAB_WEBHOOK`: GitLab project webhook secret.
   Dispatcher verifies it before recording a delivery. Worker does not mount it.
@@ -556,6 +557,12 @@ selection. It sends no prompt, so it cannot establish that the model service
 accepts generation requests. It does not check the dispatcher PAT, actual
 webhook delivery, or the GitLab permissions that require writes; inspect
 `not_verified` diagnostics. It logs no secret values.
+
+`GITLAB_READ_ACCESS` for `<source>:repository` includes the Git HTTPS
+`git-upload-pack` advertisement, even for `reply` workflows. If REST works
+but Git returns HTTP 403, check `Code: Download` and proxy access to
+`<project>.git/info/refs`. The `workItems` role checks REST only. Reply-only
+targets need no draft creation or push permissions.
 
 For `ACP_HOME_NOT_PRIVATE`, verify the named volume, owner and mode. For
 `ACP_AUTH_REQUIRED` or `ACP_MODEL_NOT_AVAILABLE`, check `worker_opencode auth list`

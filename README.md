@@ -351,7 +351,8 @@ credentials, or make real model requests. `tests/workflows/routing.test.ts`
 compares GitLab and fake-provider routing for approval and unrelated label
 additions using the same workflow. `tests/worker/branch.test.ts` routes an
 approval and a later description edit through linked branch selection.
-The fake is available only in tests.
+`tests/providers/gitlab.test.ts` checks that successful REST reads cannot
+mask a failed Git download probe. The fake is available only in tests.
 The `tests/integration/review.test.ts` regression suite is also database-independent
 and remains active without a test database URL.
 
@@ -473,8 +474,10 @@ instance.
   `User: Read` for `GET /user` so Autoworker can verify the configured bot.
   Also grant the project-scoped permissions needed by the configured workflow:
   `Project: Read`, `Work Item: Read` and issue-reply `Create`,
-  `Merge Request: Read` and draft/reply `Create`, and `Code: Download` and
-  `Push` for Git. Read-only diagnostics cannot prove write permissions.
+  `Merge Request: Read` and draft/reply `Create`. Every repository needs
+  `Code: Download`, including `reply` targets that only read the checkout.
+  Grant `Code: Push` for code publication. `doctor` checks Git download for
+  repository roles only and makes no writes.
 
 ### Run reconciliation
 

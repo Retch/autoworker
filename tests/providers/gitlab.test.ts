@@ -203,6 +203,56 @@ describe("GitLab webhook normalization and verification", () => {
 });
 
 describe("GitLab adapter controlled HTTP contract", () => {
+  function accessProbe(gitStatus: number, canPublish = false) {
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+      const url = new URL(input);
+      expect(init?.method ?? "GET").toBe("GET");
+      requests.push(url.pathname);
+      switch (url.pathname) {
+        case "/api/v4/user": return apiResponse({ id: source.policy.botUserId });
+        case "/api/v4/projects/5": return apiResponse({
+          id: 5, path_with_namespace: "group/project", can_create_merge_request_in: canPublish,
+        });
+        case "/api/v4/projects/5/issues":
+        case "/api/v4/projects/5/merge_requests": return apiResponse([]);
+        case "/group/project.git/info/refs":
+          expect(url.search).toBe("?service=git-upload-pack");
+          return new Response(null, {
+            status: gitStatus, headers: { "content-type": "application/x-git-upload-pack-advertisement" },
+          });
+        default: throw new Error(`Unexpected request: ${url.pathname}`);
+      }
+    });
+    const adapter = new GitLabAdapter({
+      trust: new GitLabTokenTrust({ TEST_BOT_TOKEN: source.baseUrl }),
+      readSecret: () => "sanitized-test-token",
+    });
+    return { adapter, requests };
+  }
+
+  it.each([false, true])("fails repository reads when REST succeeds but Git download is denied (publish=%s)", async publish => {
+    const { adapter } = accessProbe(403, publish);
+    await expect(adapter.inspectAccess(source, "repository", publish)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it("checks Git for reply-only repositories without requiring publish permissions", async () => {
+    const { adapter, requests } = accessProbe(200);
+    await expect(adapter.inspectAccess(source, "repository", false)).resolves.toMatchObject({
+      unverifiedWrites: ["review_reply"],
+    });
+    expect(requests).toContain("/group/project.git/info/refs");
+    await expect(adapter.inspectAccess(source, "repository", true)).rejects.toThrow("creating merge requests");
+  });
+
+  it("checks only REST for the work-item role", async () => {
+    const { adapter, requests } = accessProbe(403);
+    await expect(adapter.inspectAccess(source, "workItems", false)).resolves.toMatchObject({
+      unverifiedWrites: ["issue_reply"],
+    });
+    expect(requests).toEqual(["/api/v4/user", "/api/v4/projects/5", "/api/v4/projects/5/issues"]);
+  });
+
   it("loads the configured issue, merge request, and explicit public issue/MR discussions", async () => {
     const expected = new Map([
       ["/api/v4/projects/5/issues/11", {

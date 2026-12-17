@@ -238,11 +238,11 @@ export class GitLabAdapter implements WorkItemProvider, ReviewProvider, Reposito
     if (!Array.isArray(await api.get(`${api.projectPath}/${collection}`, { scope: "all", per_page: "1" }))) {
       throw new Error("GitLab returned an invalid access probe response.");
     }
-    if (role === "repository" && publish) {
-      if (project.archived === true || project.can_create_merge_request_in === false) {
+    if (role === "repository") {
+      await api.probeGitDownload(this.gitRemote(api, project));
+      if (publish && (project.archived === true || project.can_create_merge_request_in === false)) {
         throw new Error("The GitLab target does not allow creating merge requests.");
       }
-      await api.probeGitDownload(this.gitRemote(api, project));
     }
     return {
       ...projectRef(source),
