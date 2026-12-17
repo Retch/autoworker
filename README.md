@@ -216,7 +216,8 @@ test TypeScript (`src/**/*.ts` and `tests/**/*.ts`) using `tsconfig.json`.
 `npm run build` compiles production TypeScript with `tsconfig.build.json` and
 rejects type errors; tests are excluded from production output. It copies the
 runtime schemas and database migrations only after compilation succeeds.
-`npm test` runs `vitest run`; the `autoworker` npm script runs the built
+`npm test` runs `npm run build` before `vitest run` so CLI tests use the
+current code and schemas. The `autoworker` npm script runs the built
 `dist/src/cli/main.js`, so run `npm run build` first in a fresh checkout. Then
 launch the CLI from the application checkout with
 `npm run --silent autoworker -- <command>`. The authoring commands can run
@@ -272,14 +273,20 @@ For details on creating and rotating Podman secrets, see
 
 ## Tests
 
-Run the full test suite, type check, and production build with both database
-environment variables explicitly unset:
+Run the database-independent suite (including the production build) and
+type check with both database environment variables explicitly unset:
 
 ```bash
 env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test
 env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run typecheck
-env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm run build
 ```
+
+To run just the CLI tests, use
+`env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test -- tests/cli`.
+They launch the compiled CLI as a separate process and check exit statuses,
+JSON on stdout and empty stderr. Validation and simulation run with Node.js
+permissions denying network access, writes and child processes. Diff and
+export use temporary local Git repositories.
 
 The unit/provider suites use sanitized payloads, the local fake provider, and
 controlled HTTP responses. They do not call a live GitLab instance, use real
