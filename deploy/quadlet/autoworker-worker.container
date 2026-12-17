@@ -17,14 +17,15 @@ Network=autoworker-egress.network
 Network=autoworker-private.network
 Environment=PGHOST=postgres PGDATABASE=autoworker PGUSER=autoworker_worker
 Environment=AUTOWORKER_PG_PASSWORD_FILE=/run/secrets/autoworker-worker-db AUTOWORKER_CONFIG_DIR=/config
-Environment=AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json AUTOWORKER_GITLAB_SECRETS=/run/autoworker-gitlab AUTOWORKER_MODEL_SECRETS=/run/autoworker-models
+Environment=AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json AUTOWORKER_GITLAB_SECRETS=/run/autoworker-gitlab
 Environment=AUTOWORKER_RUNTIME_DIR=/var/lib/autoworker
 Secret=autoworker-worker-db,mode=0400
+Tmpfs=/etc/opencode:rw,noexec,nosuid,nodev,mode=0755
 Volume=autoworker-runtime.volume:/var/lib/autoworker
+Volume=autoworker-opencode.volume:/var/lib/opencode/home
 Volume=%h/.local/share/autoworker/config.git:/config:ro,z
 Volume=%h/.local/share/autoworker/trust:/run/autoworker-trust:ro,z
 Volume=%h/.local/share/autoworker/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z
-Volume=%h/.local/share/autoworker/secrets/models:/run/autoworker-models:ro,z
 HealthCmd=["node","/opt/autoworker/app/src/runtime/services.js","worker-health"]
 HealthInterval=10s
 HealthTimeout=8s

@@ -14,7 +14,7 @@ import { createWebhookServer } from "../webhooks/server.js";
 import { RunWorker } from "../worker/run.js";
 import { createEventHandler } from "../workflows/events.js";
 import {
-  configRepository, databasePool, loadTrust, postgresSettings, readGitLabSecret, readModelKey, readWebhookSecret,
+  configRepository, databasePool, loadTrust, postgresSettings, readGitLabSecret, readWebhookSecret,
 } from "./settings.js";
 
 const queueSchema = "pgboss";
@@ -179,7 +179,7 @@ async function service(role: "dispatcher" | "worker"): Promise<void> {
     } else {
       phase = "WORKER_RECOVERY_STARTUP_FAILED";
       const worker = new RunWorker({
-        config, store, providers, readModelKey,
+        config, store, providers,
         runtimeDirectory: process.env.AUTOWORKER_RUNTIME_DIR ?? "/var/lib/autoworker",
         onRunnerCleanupUnconfirmed: replaceWorker,
       });

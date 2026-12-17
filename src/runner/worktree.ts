@@ -14,7 +14,8 @@ const exec = promisify(execFile);
 const uuid = "[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}";
 const jobDirectory = new RegExp(`^([a-f0-9]{64})-(${uuid})$`, "u");
 export const ACP_UID = 12001;
-export const ACP_GID = 12001;
+export const CHECK_UID = 12002;
+export type RunnerUid = typeof ACP_UID | typeof CHECK_UID;
 const configFiles = ["opencode.json", "opencode.jsonc"];
 const configDirectories = [".opencode", ".agents", ".claude"];
 
@@ -47,17 +48,17 @@ async function assertAbsent(root: string, names: readonly string[]): Promise<voi
   }
 }
 
-export async function assignAgentOwnership(path: string): Promise<void> {
+export async function assignOwnership(path: string, uid: RunnerUid): Promise<void> {
   const info = await lstat(path);
   if (info.isDirectory()) {
-    for (const entry of await readdir(path)) await assignAgentOwnership(join(path, entry));
+    for (const entry of await readdir(path)) await assignOwnership(join(path, entry), uid);
   }
-  await lchown(path, ACP_UID, ACP_GID);
+  await lchown(path, uid, uid);
 }
 
-async function assignCheckoutFiles(path: string): Promise<void> {
+async function assignCheckoutFiles(path: string, uid: RunnerUid): Promise<void> {
   for (const entry of await readdir(path)) {
-    if (entry !== ".git") await assignAgentOwnership(join(path, entry));
+    if (entry !== ".git") await assignOwnership(join(path, entry), uid);
   }
 }
 
@@ -68,7 +69,7 @@ async function prepareDiscovery(checkout: string, originals: string): Promise<vo
   for (const name of [...configFiles, ...configDirectories]) {
     if (entries.includes(name)) await rename(join(checkout, name), join(originals, name));
   }
-  await assignCheckoutFiles(checkout);
+  await assignCheckoutFiles(checkout, ACP_UID);
   for (const name of configFiles) await writeFile(join(checkout, name), "{}\n", { flag: "wx", mode: 0o444 });
   for (const name of configDirectories) {
     const directory = join(checkout, name);
@@ -302,9 +303,9 @@ export class Worktrees {
     }
   }
 
-  /** After the ACP process exits, erase its home/config before a check can run as the same UID. */
+  /** Discard job scratch, then restore the tracked files before computing the candidate. */
   async finishEditing(worktree: JobWorktree): Promise<void> {
-    for (const name of ["home", "managed"]) {
+    for (const name of ["tmp", "npm-cache"]) {
       await rm(join(worktree.runtimePath, name), { recursive: true, force: true });
     }
     for (const name of [...configFiles, ...configDirectories]) {
@@ -324,7 +325,7 @@ export class Worktrees {
     const cache = await this.repositoryDirectory(repository);
     const path = join(worktree.runtimePath, "check-checkout");
     await workerGit(cache, ["worktree", "add", "--detach", "--", path, candidateSha]);
-    await assignCheckoutFiles(path);
+    await assignCheckoutFiles(path, CHECK_UID);
     await chmod(path, 0o1777);
     return { ...worktree, path, baseSha: candidateSha };
   }

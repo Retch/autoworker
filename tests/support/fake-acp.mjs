@@ -37,6 +37,9 @@ lines.on("line", line => {
   } else if (message.method === "session/set_config_option") {
     const option = configOptions.find(value => value.id === message.params.configId);
     if (option) option.currentValue = message.params.value;
+    if (option?.id === "model" && process.env.FAKE_ACP_MODEL_OVERRIDE) {
+      option.currentValue = process.env.FAKE_ACP_MODEL_OVERRIDE;
+    }
     respond(message.id, { configOptions });
   } else if (message.method === "session/prompt") {
     const prompt = message.params?.prompt?.map(item => item.text ?? "").join("\n") ?? "";

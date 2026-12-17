@@ -227,7 +227,6 @@ describe("worker internal note context", () => {
       } as never,
       providers: providers as never,
       runtimeDirectory: "/tmp/internal-note-worker-test",
-      readModelKey: vi.fn(),
     });
     vi.mocked(resolveConfig).mockReturnValue({
       bindings: new Map([[binding.binding.id, binding]]),

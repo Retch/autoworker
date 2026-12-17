@@ -13,15 +13,16 @@ can run with the worker image's tooling, if the pilot requires a check.
    mappings in [host and user-namespace requirements](#host-and-user-namespace-requirements).
 2. Prepare persistent state and the three distinct named database secrets in
    [persistent inputs and credentials](#prepare-persistent-inputs-and-credentials).
-3. Choose exactly one launcher. Start with [Podman Compose](#compose); use
+3. [Log in to OpenCode](#log-in-to-opencode) on the worker before first start.
+4. Choose exactly one launcher. Start with [Podman Compose](#compose); use
    [Quadlet](#quadlet) as the alternate. Never run both against the same state.
-4. Wait for [dispatcher readiness and worker registration](#readiness-and-startup-ownership).
+5. Wait for [dispatcher readiness and worker registration](#readiness-and-startup-ownership).
    Launcher dependency ordering does not replace the services' database and
    schema retry loops. `/readyz` can be healthy before configuration is active;
    webhook requests still receive `NO_ACTIVE_REVISION` until activation.
-5. Import and activate a reviewed, committed configuration revision using the
+6. Import and activate a reviewed, committed configuration revision using the
    [compare-and-set activation procedure](#activate-a-reviewed-config-revision).
-6. Only then [connect GitLab webhooks](#connect-gitlab).
+7. Only then [connect GitLab webhooks](#connect-gitlab).
 
 ## Host and user-namespace requirements
 
@@ -43,7 +44,7 @@ sysctl user.max_user_namespaces
 ```
 
 Subordinate UID and GID allocations must be large enough to map container IDs
-999 (PostgreSQL) and 12001 (ACP); a normal 65,536-ID allocation suffices. Start
+999 (PostgreSQL), 12001 (ACP) and 12002 (checks); a normal 65,536-ID allocation suffices. Start
 Podman without `sudo`. Both deployments map the service account to container
 UID/GID 0 with `keep-id:uid=0,gid=0`. The worker has a private container PID
 namespace and a read-only image root. Do not mount an engine socket or switch
@@ -58,7 +59,7 @@ checkout separate.
 ```bash
 state="$HOME/.local/share/autoworker"
 umask 077
-mkdir -p "$state"/{trust,secrets/{dispatcher-gitlab,worker-gitlab,webhooks,models}}
+mkdir -p "$state"/{trust,secrets/{dispatcher-gitlab,worker-gitlab,webhooks}}
 git init --bare "$state/config.git"
 ```
 
@@ -116,17 +117,55 @@ One file holds one secret value; use the precise reference as its basename:
   described in the [README](../../README.md#gitlab-pat-trust).
 - `secrets/webhooks/PILOT_GITLAB_WEBHOOK`: GitLab project webhook secret.
   Dispatcher verifies it before recording a delivery. Worker does not mount it.
-- `secrets/models/openai`: The key for the `openai` model provider in the
-  example. Use the provider ID before the slash in `profile.model`; supported
-  keys are `anthropic`, `google`, `openai`, `opencode`, and `openrouter`.
-  The worker passes only that selected model key to ACP.
 
 Keep PostgreSQL and GitLab clocks synchronized. Rotate credentials in their
-private stores. For file-backed PATs and webhook/model secrets, atomic file
+private stores. For file-backed PATs and webhook secrets, atomic file
 replacement inside the mounted directories is visible without changing YAML.
 Restart the dispatcher and replace the worker when the trusted-origin map
 changes; services load that policy at process startup. A new GitLab instance
 requires a new reference and a new trust map entry.
+
+## Log in to OpenCode
+
+Before starting **either** launcher, build the worker and run the pinned
+OpenCode CLI as the ACP user. Use the same rootless deployment account for all
+commands. This one-off container mounts only the named OpenCode home. It needs
+outbound access but no running stack, checkout, GitLab PAT or DB secret.
+
+```bash
+podman build -t localhost/autoworker-worker:v1 -f containers/worker.Containerfile .
+
+worker_opencode() {
+  podman run --rm -it --userns=keep-id:uid=0,gid=0 --user 12001:12001 \
+    --read-only --cap-drop=ALL --security-opt no-new-privileges \
+    -e HOME=/var/lib/opencode/home \
+    -v autoworker-opencode:/var/lib/opencode/home \
+    --entrypoint /usr/local/bin/opencode localhost/autoworker-worker:v1 \
+    --standalone "$@"
+}
+worker_opencode auth login openai
+worker_opencode auth list
+```
+
+Replace `openai` with the integration you need, or omit it to choose
+interactively. Use a device/headless method when offered: a browser on your
+workstation cannot reach a callback on container loopback. Enter credentials
+only in OpenCode's prompts. Repeat for other accounts. Check the listing in
+the second container, then use `worker_opencode models` to find the exact
+`provider/model` ID for the profile. A listing does not prove generation
+access. For rotation or account changes, drain work and stop the worker, use
+the same function with `auth logout`, `auth login` or `auth switch`, then
+restart it. `--standalone` avoids a shared background service.
+
+Podman creates `autoworker-opencode` on first use. Both launchers mount it
+writable at the same path. OpenCode 2.5.1 uses `~/.config/opencode` and
+`~/.local/share/opencode` (including `opencode.db` for native credentials
+and sessions). Keep the **whole** home, mode `0700`, owned by container
+UID/GID `12001:12001`; leave XDG overrides unset. Do not mount your personal
+home, edit SQLite, export credentials into YAML or delete volumes on restart.
+Treat this state and its backups as secrets. Back it up with all users of the
+volume stopped. Autoworker's job retention does not prune native history.
+Use one worker per [trust domain](worker-boundaries.md#opencode-identity-and-state).
 
 ## Start one stack
 
@@ -159,7 +198,6 @@ which pulls in dispatcher and PostgreSQL:
 
 ```bash
 podman build -t localhost/autoworker-dispatcher:v1 -f containers/dispatcher.Containerfile .
-podman build -t localhost/autoworker-worker:v1 -f containers/worker.Containerfile .
 install -m 0644 deploy/postgres-init.sh "$state/postgres-init.sh"
 quadlets="${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd"
 install -d "$quadlets"
@@ -220,8 +258,17 @@ to check binding compatibility. The new schema rejects `/skills`.
 The new worker needs no skill-store mount or `AUTOWORKER_SKILL_STORE`.
 
 Stop the worker before changing versions. Resolve or record every armed
-publication, then back up PostgreSQL, the worker runtime volume and the config
-repository together. Deploy matching dispatcher and worker versions. The
+publication, then back up PostgreSQL, the worker runtime and OpenCode volumes
+and the config repository together.
+
+When migrating from per-provider key files, install the updated Compose file
+or Quadlets (including `autoworker-opencode.volume`). Remove custom
+`AUTOWORKER_MODEL_SECRETS` settings and `secrets/models` mounts. Perform the
+[native login](#log-in-to-opencode) for every required integration before
+restarting the worker. There is no automatic import. Keep existing profile
+model IDs if available; retire obsolete keys according to your rotation policy.
+
+Deploy matching dispatcher and worker versions. The
 dispatcher is the sole runtime migration owner: start it to apply migrations
 001–008 and pg-boss changes, verify `/readyz`, then start the matching worker.
 Do not run a second migration owner or start an older worker against the new
@@ -240,7 +287,7 @@ before cleaning settled worktrees. Worker health requires a registered worker
 and readable runtime queues. This confirms worker registration and queue
 health, not ACP launch, model access, or successful model execution. ACP launch
 and model use are separate from routine health;
-the scratch-only `doctor` diagnostic below can check an isolated ACP handshake,
+the `doctor` diagnostic below can check an isolated ACP handshake,
 but cannot prove that the model service accepts generation requests.
 
 ## Activate a reviewed config revision
@@ -466,13 +513,15 @@ manual review process before starting a new approved work item. Human changes
 are never reset or force-pushed, and cancellation never resumes the cancelled
 job.
 
-Run `doctor` as an explicit operator diagnostic in a fresh worker-image
-container on the same networks. Give it only scratch runtime storage and the
-secrets necessary for its probes:
+Run `doctor` in a fresh worker-image container on the same networks. Stop
+the worker first. Use scratch runtime storage, a private system policy mount
+and the **same writable OpenCode home**. The probe creates native sessions
+and can update OpenCode state. Restart the worker after the diagnostic.
 
 ```bash
 podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 --pid=private \
   --read-only --tmpfs /var/lib/autoworker:rw,exec,nosuid,nodev,mode=0755 \
+  --tmpfs /etc/opencode:rw,noexec,nosuid,nodev,mode=0755 \
   --cap-drop=ALL --cap-add=SETUID,SETGID,SETPCAP,CHOWN,DAC_OVERRIDE,FOWNER,KILL \
   --security-opt no-new-privileges \
   --network autoworker-egress --network autoworker-private \
@@ -482,24 +531,30 @@ podman run --rm --userns=keep-id:uid=0,gid=0 --user 0:0 --pid=private \
   -e AUTOWORKER_GITLAB_TRUST_FILE=/run/autoworker-trust/gitlab.json \
   -e AUTOWORKER_GITLAB_SECRETS=/run/autoworker-gitlab \
   -e AUTOWORKER_WEBHOOK_SECRETS=/run/autoworker-webhooks \
-  -e AUTOWORKER_MODEL_SECRETS=/run/autoworker-models \
   -v "$state/config.git:/config:ro,z" -v "$state/trust:/run/autoworker-trust:ro,z" \
   -v "$state/secrets/worker-gitlab:/run/autoworker-gitlab:ro,z" \
   -v "$state/secrets/webhooks:/run/autoworker-webhooks:ro,z" \
-  -v "$state/secrets/models:/run/autoworker-models:ro,z" \
+  -v autoworker-opencode:/var/lib/opencode/home \
   localhost/autoworker-worker:v1 doctor --non-interactive --output json
 ```
 
 `doctor` uses the active configuration unless given `--revision`. It checks
-configuration, DB connection, the required secret references, trusted GitLab
+configuration, DB connection, webhook and GitLab secret references, trusted GitLab
 read access using the worker PAT, and the isolated ACP handshake and model
 selection. It sends no prompt, so it cannot establish that the model service
 accepts generation requests. It does not check the dispatcher PAT, actual
 webhook delivery, or the GitLab permissions that require writes; inspect
 `not_verified` diagnostics. It logs no secret values.
 
-Keep the same rootless account and `autoworker-runtime` volume when replacing
-the whole worker container. Do not copy its identity file to another volume.
+For `ACP_HOME_NOT_PRIVATE`, verify the named volume, owner and mode. For
+`ACP_AUTH_REQUIRED` or `ACP_MODEL_NOT_AVAILABLE`, check `worker_opencode auth list`
+and `worker_opencode models` with the worker stopped. Refresh the login or
+correct the profile. V1 does not check the model catalog during configuration;
+the runner requires ACP to confirm the selection before prompting.
+
+Keep the same rootless account and both `autoworker-opencode` and
+`autoworker-runtime` when replacing the whole worker container. Do not copy
+the runtime identity file to another volume.
 The database compares the volume identity at startup; a process-lifetime
 `flock` prevents workers from using the same volume concurrently. Use direct
 PostgreSQL or a session-affine pool and reserve connections for the job and

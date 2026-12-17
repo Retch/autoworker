@@ -207,6 +207,15 @@ describe("V1 configuration regression coverage", () => {
     expect(routeEvent(config, pilotEvent())).toEqual({ kind: "ignored", reasonCode: "NO_MATCHING_RULE" });
   });
 
+  it("accepts an unknown OpenCode provider and nested model ID but no profile credentials", () => {
+    const file = "profiles/pilot.yaml";
+    const model = "custom-provider/vendor/future-model";
+    const profile = baseFiles.get(file)!.replace("openai/test-model", model);
+    expect(resolveConfig(snapshot({ [file]: profile })).profiles.get("pilot")?.model).toBe(model);
+    expect(validateConfig(snapshot({ [file]: `${profile}\napiKey: forbidden` })))
+      .toContainEqual(expect.objectContaining({ file, fieldPath: "/apiKey" }));
+  });
+
   it("rejects an invalid model with its exact profile field path", () => {
     const value = snapshot({
       "profiles/pilot.yaml": "id: pilot\nmodel: invalid model\ninstructions: Use the task context.\npermittedActions: [implement]\n",

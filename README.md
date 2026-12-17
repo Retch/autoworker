@@ -13,10 +13,12 @@ flowchart LR
     API -->|"current provider state"| EVT
     DB -->|"run queue"| W["Worker: claim, authorize, select verified branch"]
     W -->|"before linked coding: verify MR and source branch against stored head"| API
-    W -->|"ACP stdio; feedback permissions set by workflow and approval"| ACP["OpenCode ACP child"]
+    W -->|"fresh ACP session over stdio; permissions set by workflow and approval"| ACP["OpenCode (only V1 agent)"]
+    LOGIN["Operator: opencode auth login"] -->|"before first start"| OC[("Worker OpenCode home: config, accounts, session history")]
+    ACP <-->|"native OpenCode state"| OC
     REPO["Target repository checkout"] -->|"AGENTS.md and native project skills"| ACP
     ACP -->|"implementation or one feedback reply with optional edits"| W
-    W -->|"freeze candidate; run optional check"| CHECK["Worker-controlled Git and checks"]
+    W -->|"freeze candidate; run optional check"| CHECK["Separate check user and checkout"]
     CHECK -->|"candidate and passed / failed / not_run"| W
     W -->|"save one publication intent before writes"| DB
     DB -->|"intent, cancellation state and verified branch owner before draft submission"| W
@@ -42,10 +44,16 @@ still reach GitLab after cancellation; settled recovery only observes an
 already-armed effect and records evidence. Autoworker creates draft merge
 requests for human review and never merges them.
 
-The provider contracts are provider-neutral, but GitLab is the only production
-adapter in V1. GitHub and Azure DevOps adapters remain future V2 work in the
-[draft V2 plan](docs/plans/2026-12-10-autoworker-v2-draft.md). Automated tests
-exercise fakes and controlled responses; they do not establish that the
+**Autoworker V1** runs only OpenCode via ACP over stdio. GitLab is the only
+production work-item and repository provider.
+
+**Planned for Autoworker V2:** The [draft V2 plan](docs/plans/2026-12-10-autoworker-v2-draft.md#5-acp-agents)
+requires both Codex CLI and Claude Code via ACP alongside OpenCode. V2 will
+select the agent separately from its model and validate that pairing on the
+worker. Neither additional agent is available in V1. GitHub and Azure DevOps
+Services adapters are also planned for V2.
+
+Automated tests exercise fakes and controlled responses; they do not establish that the
 documented Podman host, UID mappings, filesystem isolation, provider
 permissions, or live model execution have been verified.
 
@@ -184,6 +192,12 @@ sanitized event. Keep the issue/work-item source role (`issues`) and target
 repository role (`target`) mapped explicitly in the binding, even when both
 roles point to the same GitLab project.
 
+`model` selects a `provider/model` ID within OpenCode. For example,
+`openai/gpt-5.2` still runs OpenCode, not Codex CLI. V1 checks its shape offline;
+it has no model-provider list, credential field or availability check during
+configuration. ACP must advertise and confirm the requested model at runtime.
+An unavailable model fails the run rather than falling back to a default.
+
 See [the full GitLab example](examples/config/), [configuration schemas](schemas/v1/),
 and [the authoring skill](.agents/skills/autoworker-config/SKILL.md). Add
 feedback handling only when the pilot needs issue or merge-request comments:
@@ -262,6 +276,14 @@ your own sources and bindings in the destination configuration repository.
 Keep credentials out of profiles and skills as well as out of workflow YAML.
 
 ## Operate the pilot
+
+**Before first startup**, [log in with OpenCode on the worker](docs/operations/pilot.md#log-in-to-opencode).
+Compose and Quadlet reuse the writable `autoworker-opencode` volume across
+container replacements. It holds native configuration, accounts and session
+history. Jobs start fresh sessions in separate Git worktrees with private
+temporary files. Configured checks use a separate user without access to the
+OpenCode home. A coding shell runs as the account owner: use one worker only
+for projects that can trust each other with that state.
 
 Follow the [Podman deployment and GitLab setup guide](docs/operations/pilot.md)
 for startup, secret provisioning, initial `config apply`, runtime diagnostics
@@ -355,7 +377,8 @@ env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test
 The fake ACP process tests rely on POSIX process-group signals. Run them on
 Linux (or another compatible POSIX host); they do not launch a real model.
 
-The runner suites cover fake-ACP protocol/cancellation behavior, target-branch
+The runner suites cover fake-ACP selection failures and cancellation, shared
+home and disposable scratch paths, separate check identity, target-branch
 and exact MR-head worktree selection, native skill visibility, isolation and
 restoration of project settings, and cleanup/reconciliation decisions.
 The worktree suite stubs Git to test HTTP 403 recognition and redaction.

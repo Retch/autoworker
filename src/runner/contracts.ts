@@ -16,8 +16,6 @@ export interface AgentRequest {
   worktree: JobWorktree;
   runner: MainConfig["runner"];
   model: string;
-  /** Resolved by the trusted worker for the selected provider only. */
-  modelApiKey?: string;
   mode: "code" | "answer";
   instructions: string;
   task: string;

@@ -9,7 +9,7 @@ import type { ReadSecret } from "../providers/contracts.js";
 import { probeAgent } from "../runner/acp-stdio.js";
 import { RunnerError } from "../runner/process.js";
 import { assertTrustedDirectory } from "../runner/worktree.js";
-import { databasePool, loadTrust, readGitLabSecret, readModelKey, readWebhookSecret } from "../runtime/settings.js";
+import { databasePool, loadTrust, readGitLabSecret, readWebhookSecret } from "../runtime/settings.js";
 import { readSnapshot } from "./config.js";
 
 interface Check {
@@ -19,7 +19,7 @@ interface Check {
   detail?: string;
 }
 
-async function probeLaunch(config: ResolvedConfig, model: string, key: string): Promise<void> {
+async function probeLaunch(config: ResolvedConfig, model: string): Promise<void> {
   const root = process.env.AUTOWORKER_RUNTIME_DIR ?? "/var/lib/autoworker";
   await assertTrustedDirectory(root);
   const runtimePath = await mkdtemp(join(root, "doctor-"));
@@ -33,7 +33,7 @@ async function probeLaunch(config: ResolvedConfig, model: string, key: string): 
     for (const name of ["opencode.json", "opencode.jsonc"]) await writeFile(join(path, name), "{}", { mode: 0o444 });
     await probeAgent({
       worktree: { jobId: "doctor", path, runtimePath, baseSha: "" }, runner: config.main.runner,
-      model, modelApiKey: key, mode: "answer", instructions: "", task: "",
+      model, mode: "answer", instructions: "", task: "",
       deadlineSeconds: 30,
     }, new AbortController().signal);
   } catch (error) {
@@ -85,7 +85,6 @@ export async function doctor(repo: ConfigRepository, revision?: string) {
   const secret = async (code: string, reference: string, read: ReadSecret) => {
     const value = await Promise.resolve().then(() => read(reference)).catch(() => undefined);
     checks.push({ code, subject: reference, status: value ? "passed" : "failed" });
-    return value;
   };
   for (const ref of new Set([...config.sources.values()].map(source => source.webhookSecretRef))) {
     await secret("WEBHOOK_SECRET", ref, readWebhookSecret);
@@ -128,17 +127,9 @@ export async function doctor(repo: ConfigRepository, revision?: string) {
       }
     }
   }
-  const keys = new Map<string, string | undefined>();
   for (const model of models) {
-    const provider = model.split("/")[0];
-    if (!keys.has(provider)) keys.set(provider, await secret("MODEL_SECRET", provider, readModelKey));
-    const key = keys.get(provider);
-    if (!key) {
-      checks.push({ code: "ACP_LAUNCH", subject: model, status: "not_verified", detail: "Model secret unavailable." });
-      continue;
-    }
     try {
-      await probeLaunch(config, model, key);
+      await probeLaunch(config, model);
       checks.push({ code: "ACP_LAUNCH", subject: model, status: "passed" });
     } catch (error) {
       checks.push({ code: "ACP_LAUNCH", subject: model, status: "failed",

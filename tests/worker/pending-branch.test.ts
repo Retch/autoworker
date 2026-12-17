@@ -592,7 +592,6 @@ describe("durable pending bot-branch ownership", () => {
       config: config as never,
       providers: { get: () => provider } as never,
       runtimeDirectory: "/tmp/pending-branch-worker-test",
-      readModelKey: vi.fn(),
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     const attempt = {
@@ -708,7 +707,6 @@ describe("durable pending bot-branch ownership", () => {
       config: { loadConfig: vi.fn(async () => snapshot) } as never,
       providers: { get: () => provider } as never,
       runtimeDirectory: "/tmp/pending-branch-check-test",
-      readModelKey: vi.fn(async () => "model-key"),
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });

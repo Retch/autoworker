@@ -94,6 +94,17 @@ describe("ACP stdio runner with fake ACP child", () => {
       .rejects.toMatchObject({ code: "ACP_PERMISSION_REQUIRED" });
   });
 
+  it("rejects an unavailable model instead of prompting with a default", async () => {
+    await expect(runAgent({ ...baseRequest, model: "custom/unknown" }, new AbortController().signal))
+      .rejects.toMatchObject({ code: "ACP_MODEL_NOT_AVAILABLE" });
+  });
+
+  it("fails closed if the server selects a different model", async () => {
+    environment = { FAKE_ACP_MODEL_OVERRIDE: "fallback/model" };
+    await expect(runAgent(baseRequest, new AbortController().signal))
+      .rejects.toMatchObject({ code: "ACP_MODEL_NOT_SELECTED" });
+  });
+
   it("reports missing model authentication without waiting for interactive input", async () => {
     environment = { FAKE_ACP_AUTH: "1" };
 

@@ -163,7 +163,6 @@ describe("linked review precedence over pending bot-branch adoption", () => {
       config: { loadConfig: vi.fn(async () => ({})) } as never,
       providers: { get: () => provider } as never,
       runtimeDirectory: "/tmp/pending-branch-linked-review",
-      readModelKey: vi.fn(async () => "model-key"),
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });

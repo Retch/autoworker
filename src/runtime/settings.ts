@@ -15,10 +15,10 @@ export async function loadTrust(): Promise<GitLabTokenTrust> {
   return new GitLabTokenTrust(JSON.parse(await readFile(file, "utf8")));
 }
 
-/** Separate directories keep webhook, provider, and model references in distinct namespaces. */
-export function secretReader(directory: string | undefined, referencePattern = /^[A-Z_][A-Z0-9_]*$/u): ReadSecret {
+/** Webhook secrets and GitLab PATs live in separate namespaces. */
+export function secretReader(directory: string | undefined): ReadSecret {
   return async reference => {
-    if (!directory || !referencePattern.test(reference)) return undefined;
+    if (!directory || !/^[A-Z_][A-Z0-9_]*$/u.test(reference)) return undefined;
     try {
       return (await readFile(join(directory, reference), "utf8")).replace(/\r?\n$/u, "") || undefined;
     } catch (error) {
@@ -30,7 +30,6 @@ export function secretReader(directory: string | undefined, referencePattern = /
 
 export const readGitLabSecret = secretReader(process.env.AUTOWORKER_GITLAB_SECRETS);
 export const readWebhookSecret = secretReader(process.env.AUTOWORKER_WEBHOOK_SECRETS);
-export const readModelKey = secretReader(process.env.AUTOWORKER_MODEL_SECRETS, /^[a-z][a-z0-9-]*$/u);
 
 export async function postgresSettings() {
   const file = process.env.AUTOWORKER_PG_PASSWORD_FILE;

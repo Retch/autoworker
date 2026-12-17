@@ -222,14 +222,12 @@ async function runScenario(options: ScenarioOptions) {
   if (options.publisherError) publisherMock.resume.mockRejectedValue(options.publisherError);
 
   const configLoad = vi.fn(async () => ({}));
-  const readModelKey = vi.fn(async () => "model-key");
   const onRunnerCleanupUnconfirmed = vi.fn();
   const worker = new RunWorker({
     store: store as never,
     config: { loadConfig: configLoad } as never,
     providers: { get: () => provider } as never,
     runtimeDirectory: "/worker/runtime",
-    readModelKey,
     onRunnerCleanupUnconfirmed,
   });
   Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
@@ -258,7 +256,7 @@ async function runScenario(options: ScenarioOptions) {
   return {
     result, currentJob, insertedIntent, sqlCalls, provider, worktrees, attempt, selectedReview, worktree,
     recordRunnerStarting, recordRunnerStopped, configLoad, monitorStop,
-    readModelKey, onRunnerCleanupUnconfirmed, error,
+    onRunnerCleanupUnconfirmed, error,
   };
 }
 
@@ -274,7 +272,7 @@ describe("review worker orchestration", () => {
     expect(runAgent).toHaveBeenCalledWith(expect.objectContaining({ mode: "answer" }), expect.any(AbortSignal));
     expect(state.recordRunnerStarting.mock.invocationCallOrder[0])
       .toBeLessThan(vi.mocked(runAgent).mock.invocationCallOrder[0]);
-    expect(state.readModelKey).toHaveBeenCalledWith("openai");
+    expect(vi.mocked(runAgent).mock.calls[0][0].model).toBe("openai/test-model");
     expect(commitChanges).not.toHaveBeenCalled();
     expect(state.worktrees.pinCandidate).not.toHaveBeenCalled();
     expect(state.worktrees.stageReply).toHaveBeenCalledOnce();

@@ -41,7 +41,6 @@ describe("worker startup worktree reconciliation", () => {
       config: { loadConfig: vi.fn() } as never,
       providers: { get: vi.fn() } as never,
       runtimeDirectory: "/worker/runtime",
-      readModelKey: vi.fn(),
     });
     Object.defineProperty(worker, "volumeLock", { value: {}, writable: true });
     Object.defineProperty(worker, "worktrees", { value: worktrees, writable: true });

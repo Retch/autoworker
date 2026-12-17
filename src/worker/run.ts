@@ -33,7 +33,6 @@ export interface WorkerDependencies {
   providers: ProviderRegistry;
   /** Private, persistent volume shared by successive instances of the single worker service. */
   runtimeDirectory: string;
-  readModelKey(providerId: string): string | undefined | Promise<string | undefined>;
   onRunnerCleanupUnconfirmed?: () => void;
 }
 
@@ -184,7 +183,7 @@ export class RunWorker {
     await this.worktrees.removeJob(repository, job.id);
     const preparation = await prepareRun({
       job, attempt, binding, resolved, store, providers: this.deps.providers,
-      worktrees: this.worktrees, control: this.control, readModelKey: this.deps.readModelKey,
+      worktrees: this.worktrees, control: this.control,
     });
     if (preparation.kind === "finish") {
       return this.finish(attempt, preparation.state, preparation.reason);

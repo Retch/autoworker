@@ -3,9 +3,9 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { JobWorktree } from "../runner/contracts.js";
 import { RunnerError, spawnUnprivileged, stopAgent } from "../runner/process.js";
-import { assignAgentOwnership } from "../runner/worktree.js";
+import { assignOwnership, CHECK_UID } from "../runner/worktree.js";
 
-/** Checks use the same containment as ACP but receive no credentials, including model credentials. */
+/** A separate UID keeps repository checks out of the persistent OpenCode home. */
 export async function runCheck(
   worktree: JobWorktree, [command, ...args]: [string, ...string[]], signal: AbortSignal,
 ): Promise<boolean> {
@@ -13,9 +13,9 @@ export async function runCheck(
   const tmp = join(home, "tmp");
   await mkdir(home, { mode: 0o700 });
   await mkdir(tmp, { mode: 0o700 });
-  await assignAgentOwnership(home);
+  await assignOwnership(home, CHECK_UID);
   signal.throwIfAborted();
-  const child = spawnUnprivileged(command.includes("/") ? command : `/usr/bin/${command}`, args, worktree.path, {
+  const child = spawnUnprivileged(CHECK_UID, command.includes("/") ? command : `/usr/bin/${command}`, args, worktree.path, {
     PATH: "/usr/bin:/bin",
     HOME: home,
     TMPDIR: tmp,

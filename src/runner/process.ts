@@ -1,34 +1,30 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { chmod, cp, lstat, mkdir, symlink, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentRequest } from "./contracts.js";
-import { ACP_GID, ACP_UID, assertTrustedDirectory, assignAgentOwnership } from "./worktree.js";
+import { ACP_UID, assertTrustedDirectory, assignOwnership, type RunnerUid } from "./worktree.js";
 
 const pinnedPackage = "--package=@opencode/cli@2.5.1";
 const npmSeed = "/opt/autoworker/npm-seed";
-const credentialsByProvider = new Map([
-  ["anthropic", "ANTHROPIC_API_KEY"],
-  ["google", "GOOGLE_API_KEY"],
-  ["openai", "OPENAI_API_KEY"],
-  ["opencode", "OPENCODE_API_KEY"],
-  ["openrouter", "OPENROUTER_API_KEY"],
-]);
+const home = "/var/lib/opencode/home";
+const managed = "/etc/opencode";
 
 export class RunnerError extends Error {
   constructor(readonly code: string) { super(code); }
 }
 
 let cleanupUnconfirmed = false;
+let policyInstalled = false;
 
 export function assertRunnerAvailable(): void {
   if (cleanupUnconfirmed) throw new RunnerError("ACP_CLEANUP_UNCONFIRMED");
 }
 
-export function spawnUnprivileged(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
+export function spawnUnprivileged(uid: RunnerUid, command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv) {
   assertRunnerAvailable();
   const child = spawn("/usr/bin/setpriv", [
-    `--reuid=${ACP_UID}`, `--regid=${ACP_GID}`, "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
+    `--reuid=${uid}`, `--regid=${uid}`, "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all",
     "--bounding-set=-all", "--no-new-privs", "--", command, ...args,
   ], {
     cwd, detached: true, shell: false, stdio: ["pipe", "pipe", "pipe"], env,
@@ -44,17 +40,15 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
       args.length !== runner.args.length || args.some((value, i) => value !== runner.args[i])) {
     throw new RunnerError("ACP_PACKAGE_NOT_INSTALLED");
   }
-  const provider = request.model.split("/")[0];
-  const keyName = credentialsByProvider.get(provider);
-  if (!keyName) throw new RunnerError("ACP_PROVIDER_UNSUPPORTED");
-  if (!request.modelApiKey) throw new RunnerError("ACP_AUTH_REQUIRED");
   await assertTrustedDirectory(worktree.runtimePath);
   await assertTrustedDirectory(npmSeed);
-  try {
-    await lstat("/etc/opencode");
+  await assertTrustedDirectory(managed);
+  if ((await readdir(managed)).some(name => !policyInstalled || name !== "opencode.json")) {
     throw new RunnerError("ACP_UNEXPECTED_SYSTEM_CONFIG");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const owner = await lstat(home);
+  if (!owner.isDirectory() || owner.uid !== ACP_UID || owner.gid !== ACP_UID || (owner.mode & 0o7777) !== 0o700) {
+    throw new RunnerError("ACP_HOME_NOT_PRIVATE");
   }
   if (worktree.path !== join(worktree.runtimePath, "checkout")) throw new RunnerError("ACP_WORKTREE_NOT_ISOLATED");
   const checkout = await lstat(worktree.path);
@@ -68,22 +62,18 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
       throw new RunnerError("ACP_WORKTREE_NOT_ISOLATED");
     }
   }
-  const home = join(worktree.runtimePath, "home");
-  const managed = join(worktree.runtimePath, "managed");
-  const configHome = join(managed, "config");
-  const cache = join(home, "npm-cache");
-  const tmp = join(home, "tmp");
-  await mkdir(home, { mode: 0o755 });
+  const cache = join(worktree.runtimePath, "npm-cache");
+  const tmp = join(worktree.runtimePath, "tmp");
   await cp(npmSeed, cache, { recursive: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-  await assignAgentOwnership(cache);
-  for (const directory of [tmp, join(home, "data"), join(home, "cache"), join(home, "state")]) {
-    await mkdir(directory, { mode: 0o700 });
-    await assignAgentOwnership(directory);
-  }
-  await mkdir(join(configHome, "opencode"), { recursive: true, mode: 0o755 });
-  await symlink(configHome, join(home, ".config"), "dir");
+  await assignOwnership(cache, ACP_UID);
+  await mkdir(tmp, { mode: 0o700 });
+  await assignOwnership(tmp, ACP_UID);
+  // One ACP process per container. Replace its system policy on root-only writable tmpfs
+  // before each launch; this layer outranks the persistent global and project configs.
+  const policy = join(managed, "opencode.json");
+  if (policyInstalled) await rm(policy, { force: true });
   const localTools = ["read", "glob", "grep", "skill", ...(request.mode === "code" ? ["edit", "shell"] : [])];
-  await writeFile(join(configHome, "opencode", "opencode.json"), JSON.stringify({
+  await writeFile(policy, JSON.stringify({
     snapshots: false,
     update: "disable",
     formatter: false,
@@ -97,26 +87,18 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
       { action: "plugin.use", resource: "*", effect: "deny" },
       { action: "websearch.use", resource: "*", effect: "deny" },
       { action: "integration.connect", resource: "*", effect: "deny" },
-      { action: "integration.use", resource: "*", effect: "deny" },
-      { action: "integration.use", resource: provider, effect: "allow" },
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: provider, effect: "allow" },
       ...(request.mode === "answer" ? [
         { action: "tool.use", resource: "edit:*", effect: "deny" },
         { action: "tool.use", resource: "shell:*", effect: "deny" },
       ] : []),
     ],
   }), { flag: "wx", mode: 0o444 });
-  await chmod(managed, 0o555);
+  policyInstalled = true;
   signal.throwIfAborted();
-  const subprocess = spawnUnprivileged("/usr/bin/npx", args, worktree.path, {
+  return spawnUnprivileged(ACP_UID, "/usr/bin/npx", args, worktree.path, {
     PATH: "/usr/bin:/bin",
     HOME: home,
     USER: "autoworker-acp",
-    XDG_CONFIG_HOME: configHome,
-    XDG_DATA_HOME: join(home, "data"),
-    XDG_CACHE_HOME: join(home, "cache"),
-    XDG_STATE_HOME: join(home, "state"),
     TMPDIR: tmp,
     LANG: "C.UTF-8",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -125,10 +107,8 @@ export async function spawnAgent(request: AgentRequest, signal: AbortSignal) {
     npm_config_cache: cache,
     npm_config_offline: "true",
     npm_config_userconfig: "/dev/null",
-    npm_config_globalconfig: join(configHome, "npmrc"),
-    [keyName]: request.modelApiKey,
+    npm_config_globalconfig: join(managed, "npmrc"),
   });
-  return subprocess;
 }
 
 function exited(child: ChildProcessWithoutNullStreams): boolean {

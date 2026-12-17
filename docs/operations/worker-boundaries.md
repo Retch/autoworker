@@ -4,8 +4,8 @@
 
 The Fedora 45 worker image pins `@opencode/cli@2.5.1`. Run the trusted worker
 as UID 0 **inside a rootless Podman user namespace**, with UID/GID 12001 mapped
-for ACP and a private container PID namespace. The container should terminate
-if its worker entrypoint dies. Do not share the host PID namespace or mount a
+for ACP, 12002 for checks and a private container PID namespace. The container
+should terminate if its worker entrypoint dies. Do not share the host PID namespace or mount a
 container-engine socket.
 
 The trusted worker parent retains `CAP_KILL` so it can signal the ACP process
@@ -32,12 +32,40 @@ processes left in that container, including detached sessions.
 
 The container shares its filesystem and `/proc` mount. Keep PostgreSQL and
 GitLab credentials in the trusted worker environment or worker-only files;
-secrets and the Git cache must be inaccessible to UID 12001. Pass only the
-selected model's credential to ACP and allow its bare provider ID in both
-`provider.use` and `integration.use`. The [pinned ACP catalog](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli-rs/crates/acp/src/config_option.rs)
+secrets and the Git cache must be inaccessible to both unprivileged UIDs.
+The worker constructs each subprocess environment from scratch.
+
+## OpenCode identity and state
+
+The [operator login](pilot.md#log-in-to-opencode) and ACP use the same pinned
+binary version, UID/GID 12001 and `HOME=/var/lib/opencode/home`. Leave XDG
+overrides unset. The `autoworker-opencode` volume persists global config,
+accounts, session history, state and caches. The worker checks that the mount
+root is a private directory (`12001:12001`, mode `0700`); it never recursively
+changes ownership of native state. The image's root-owned parent directory
+allows traversal by group 12001 only. Checks run as 12002 with no extra groups.
+
+Each job starts a new ACP process and `session/new` in its own worktree.
+`TMPDIR` and the writable copy of the offline npm seed are job-local. Before
+each launch the trusted worker writes `/etc/opencode/opencode.json` on a
+container-private tmpfs. Only root can write there. Run one ACP session at a
+time; keep this mount empty at startup. OpenCode [system settings and policies](https://opencode.ai/docs/config/#locations)
+take precedence over native global and project config. Answer jobs hard-deny
+shell and edits. The worker filters project discovery paths as described below.
+
+**One worker is one trust domain.** A coding shell and anything it executes
+run as the owner of all OpenCode accounts, config and prior sessions. They can
+read or change that state, including what future jobs see. A fresh session,
+tool policies and a clean Git diff are not a sandbox for hostile code. Use
+dedicated accounts, trusted projects and separate deployments for different
+trust domains. Protect backups like credentials; session data may include
+source code and issue text.
+
+Autoworker passes no model keys and does not choose a provider from a list.
+The [pinned ACP catalog](https://github.com/anomalyco/opencode/blob/d98c6c183c72d0f9aa66108721b2a27c04936df2/packages/cli-rs/crates/acp/src/config_option.rs)
 advertises base model IDs in `model.currentValue` and variants separately in
-`effort.currentValue`. Rootless support, confinement, and behavior of the
-pinned package are pending runtime verification.
+`effort.currentValue`. Verify Linux confinement and live model access on the
+target Fedora deployment during the pilot.
 
 ## Repository skills
 
@@ -144,9 +172,9 @@ restores the original paths so filtering cannot publish deletions.
   The hint never clears `dispatching`, releases the repository or changes
   the retry budget.
 - Freeze the candidate before running checks. Launch the configured argv in
-  its own process group as UID/GID 12001, without the model key, GitLab PAT,
-  or database credentials. After the ACP process exits, erase its home and
-  managed configuration before creating a fresh check home and XDG paths.
+  its own process group as UID/GID 12002, without OpenCode state, GitLab PAT,
+  or database credentials. After the ACP process exits, erase its job scratch
+  before creating a fresh check home and XDG paths.
   Checks run from a clean checkout of the candidate; the old checkout is
   inaccessible to their UID, and changes made by the check are not published.
 - An armed write whose response was lost is never replayed just because a read
@@ -446,8 +474,8 @@ cancelled job.
   `registerFailedEventConsumer`. The dispatcher needs provider read access
   for approval and comment verification.
 - Construct `RunWorker` with `RuntimeStore`, `ConfigRepository`,
-  `ProviderRegistry`, a worker-owned persistent runtime directory, and a
-  selected-provider model key resolver. Run one worker service with a private,
+  `ProviderRegistry` and a worker-owned persistent runtime directory. Mount
+  the private OpenCode home separately. Run one worker service with a private,
   root-owned named local volume mounted at the same path on replacement.
   `worker.register(queue)` acquires a process-lifetime Linux `flock` on that
   volume and binds its ID to the runtime database before registering the

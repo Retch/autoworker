@@ -27,7 +27,6 @@ export interface PrepareRunInput {
   providers: ProviderRegistry;
   worktrees: Worktrees;
   control: RunControl;
-  readModelKey(providerId: string): string | undefined | Promise<string | undefined>;
 }
 
 function feedbackReply(output: string, candidateSha: string | null): string {
@@ -99,14 +98,13 @@ export async function prepareRun(input: PrepareRunInput): Promise<Preparation> {
           throw new JobBlocked("REMOTE_BRANCH_CHANGED");
         }
       }
-      const modelApiKey = await input.readModelKey(binding.profile.model.split("/")[0]);
       const worktree = await worktrees.prepareWorktree(repository, base.sha, job.id);
       await control.recordRunnerStarting(attempt);
       runnerStarted = true;
       monitor.signal.throwIfAborted();
       const deadlineAt = performance.now() + resolved.limits.codingDeadlineSeconds * 1000;
       const result = await runAgent({
-        worktree, runner: resolved.main.runner, model: binding.profile.model, modelApiKey,
+        worktree, runner: resolved.main.runner, model: binding.profile.model,
         mode: coding ? "code" : "answer", instructions: binding.profile.instructions,
         task: taskPrompt(job, context), deadlineSeconds: resolved.limits.codingDeadlineSeconds,
       }, monitor.signal);

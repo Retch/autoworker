@@ -14,8 +14,11 @@ description: Author and review Autoworker V1 GitLab configuration in Git. Use fo
    filenames to IDs. Map both the work-item (`issues`) and repository
    (`target`) slots explicitly, even when both use one GitLab project. Verify
    the GitLab origin, project, bot, and authorized actor IDs with the operator.
-   Store secret references only; never commit values or the trusted PAT origin
-   map.
+   Store only references for GitLab secrets; never commit values or the trusted
+   PAT origin map. Set `profile.model` to an OpenCode `provider/model` ID.
+   V1 checks its syntax only. Authentication belongs to the operator's
+   [worker-local OpenCode login](../../../docs/operations/pilot.md#log-in-to-opencode);
+   never add model credentials or references to YAML.
 3. Keep mandatory instructions in the profile. Do not add a `skills` field.
    OpenCode discovers optional skills in the target repository's
    `.agents/skills/`, `.claude/skills/` and `.opencode/skills/` directories.

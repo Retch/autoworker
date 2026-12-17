@@ -11,6 +11,7 @@ interface ComposeService {
   ports?: unknown;
   read_only?: boolean;
   secrets?: unknown[];
+  tmpfs?: string[];
   volumes?: unknown[];
 }
 
@@ -124,8 +125,11 @@ describe("worker deployment capabilities", () => {
     expect(composeVolumes(dispatcher)).toContain("${HOME}/.local/share/autoworker/config.git:/config:ro,z");
     expect(composeVolumes(worker)).toContain("${HOME}/.local/share/autoworker/config.git:/config:ro,z");
     expect(composeVolumes(dispatcher).some(volume => volume.includes("/secrets/webhooks:/run/autoworker-webhooks:ro"))).toBe(true);
-    expect(composeVolumes(dispatcher).some(volume => volume.includes("/secrets/models:"))).toBe(false);
-    expect(composeVolumes(worker).some(volume => volume.includes("/secrets/models:/run/autoworker-models:ro"))).toBe(true);
+    expect(composeText).not.toMatch(/secrets\/models|autoworker-models|AUTOWORKER_MODEL_SECRETS/);
+    expect(composeVolumes(worker)).toContain("autoworker-opencode:/var/lib/opencode/home");
+    expect(compose.volumes?.["autoworker-opencode"]?.name).toBe("autoworker-opencode");
+    expect(composeVolumes(dispatcher).join()).not.toContain("autoworker-opencode");
+    expect(worker.tmpfs).toContain("/etc/opencode:rw,noexec,nosuid,nodev,mode=0755");
     expect(composeVolumes(worker).some(volume => volume.includes("/secrets/webhooks:"))).toBe(false);
 
     expect(postgres?.read_only).not.toBe(true);
@@ -160,8 +164,12 @@ describe("worker deployment capabilities", () => {
     expect(quadletContainerDirectives(workerQuadlet, "Volume")).toContain("autoworker-runtime.volume:/var/lib/autoworker");
     expect(runtimeVolume).toContain("VolumeName=autoworker-runtime");
     expect(quadletContainerDirectives(dispatcherQuadlet, "Volume").some(volume => volume.includes("/secrets/webhooks:/run/autoworker-webhooks:ro"))).toBe(true);
-    expect(quadletContainerDirectives(dispatcherQuadlet, "Volume").some(volume => volume.includes("/secrets/models:"))).toBe(false);
-    expect(quadletContainerDirectives(workerQuadlet, "Volume").some(volume => volume.includes("/secrets/models:/run/autoworker-models:ro"))).toBe(true);
+    expect(workerQuadlet + dispatcherQuadlet).not.toMatch(/secrets\/models|autoworker-models|AUTOWORKER_MODEL_SECRETS/);
+    expect(dispatcherQuadlet).not.toContain("autoworker-opencode");
+    expect(quadletContainerDirectives(workerQuadlet, "Volume")).toContain("autoworker-opencode.volume:/var/lib/opencode/home");
+    expect(await readFile(new URL("../../deploy/quadlet/autoworker-opencode.volume", import.meta.url), "utf8"))
+      .toContain("VolumeName=autoworker-opencode");
+    expect(quadletContainerDirectives(workerQuadlet, "Tmpfs")).toEqual(worker.tmpfs);
     expect(quadletContainerDirectives(workerQuadlet, "Volume").some(volume => volume.includes("/secrets/webhooks:"))).toBe(false);
     expect(quadletContainerDirectives(workerQuadlet, "ReadOnly")).toEqual(["true"]);
     expect(quadletContainerDirectives(dispatcherQuadlet, "ReadOnly")).toEqual(["true"]);
@@ -177,6 +185,21 @@ describe("worker deployment capabilities", () => {
       .toEqual(["autoworker-postgres-db", "autoworker-dispatcher-db", "autoworker-worker-db"]);
     expect(quadletContainerDirectives(dispatcherQuadlet, "Secret")).toEqual(["autoworker-dispatcher-db,mode=0400"]);
     expect(quadletContainerDirectives(workerQuadlet, "Secret")).toEqual(["autoworker-worker-db,mode=0400"]);
+  });
+
+  it("uses the ACP identity for login and mounts the same state and policy paths for doctor", async () => {
+    const pilot = await readFile(new URL("../../docs/operations/pilot.md", import.meta.url), "utf8");
+    const login = pilot.match(/worker_opencode\(\) \{[\s\S]+?\n\}/u)?.[0];
+    const doctor = doctorCommand(pilot);
+    expect(login).toContain("--user 12001:12001");
+    expect(login).toContain("HOME=/var/lib/opencode/home");
+    expect(login).toContain("--entrypoint /usr/local/bin/opencode");
+    expect(login).not.toMatch(/--secret|autoworker-gitlab|autoworker-runtime/);
+    for (const command of [login, doctor]) {
+      expect(command).toContain("-v autoworker-opencode:/var/lib/opencode/home");
+      expect(command).not.toMatch(/autoworker-models|AUTOWORKER_MODEL_SECRETS/);
+    }
+    expect(doctor).toContain("--tmpfs /etc/opencode:rw,noexec,nosuid,nodev,mode=0755");
   });
 
   it("keeps the worker capability allowlist aligned across Compose, Quadlet, and doctor", async () => {

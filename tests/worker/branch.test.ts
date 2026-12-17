@@ -294,7 +294,6 @@ describe("verified bot branch selection", () => {
       config: { loadConfig: vi.fn(async () => ({})) } as never,
       providers: { get: () => provider } as never,
       runtimeDirectory: "/tmp/linked-branch-worker-test",
-      readModelKey: vi.fn(),
     });
     const worktrees = {
       removeJob: vi.fn(async () => undefined),
