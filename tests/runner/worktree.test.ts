@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { source } from "../support/fixtures.js";
-import { Worktrees } from "../../src/runner/worktree.js";
+import { workerGit, Worktrees } from "../../src/runner/worktree.js";
 
 const execFileMock = vi.hoisted(() => vi.fn());
 
@@ -106,6 +106,71 @@ function providerRegistry() {
     }),
   };
 }
+
+describe("Git push diagnostics", () => {
+  const remoteUrl = "https://gitlab.example.test/project.git";
+  const credential = { remoteUrl, username: "bot", password: "sentinel-token" };
+  const denied = `fatal: unable to access '${remoteUrl}/': The requested URL returned error: 403\n`;
+
+  async function failedGit(worktrees: Worktrees, command: string, stderr: string, code: number | null = 128) {
+    const ref = "refs/heads/autoworker/test";
+    const push = command === "push"
+      ? { ref, expectedSha: null, rejectionPath: worktrees.pushRejectionPath(repository, jobA) }
+      : undefined;
+    execFileMock.mockImplementationOnce((_command, _args, _options, callback) => {
+      callback(Object.assign(new Error(`Git failed: ${credential.password}`), {
+        code, signal: code === null ? "SIGKILL" : null, stderr: Buffer.from(stderr),
+      }));
+    });
+    await expect(workerGit(root, [command, "--", remoteUrl, `${shaA}:${ref}`], credential, push))
+      .rejects.toEqual(new Error("Trusted Git operation failed."));
+  }
+
+  it("keeps only a private job-scoped hint across a restart and removes it with the job", async () => {
+    const worktrees = new Worktrees(root, providerRegistry() as never);
+    const tree = await worktrees.prepareWorktree(repository, shaA, jobA);
+    await failedGit(worktrees, "push", `remote: ${credential.password}\n${denied}`);
+
+    const hint = join(tree.runtimePath, "push-diagnostic");
+    expect(await readFile(hint, "utf8")).toBe("GIT_PUSH_HTTP_403\n");
+    expect((await stat(hint)).mode & 0o777).toBe(0o600);
+    const restarted = new Worktrees(root, providerRegistry() as never);
+    expect(await restarted.pushReportedHttp403(repository, jobA)).toBe(true);
+    expect(await restarted.pushRejectedBeforeUpdate(repository, jobA)).toBe(false);
+    expect(await restarted.pushReportedHttp403(repository, jobB)).toBe(false);
+    expect(await restarted.pushReportedHttp403({ source: { ...source, projectId: 6 } }, jobA)).toBe(false);
+    await restarted.removeJob(repository, jobA);
+    expect(await restarted.pushReportedHttp403(repository, jobA)).toBe(false);
+  });
+
+  it("ignores reads, remote text, unrelated errors and interrupted pushes", async () => {
+    const worktrees = new Worktrees(root, providerRegistry() as never);
+    const tree = await worktrees.prepareWorktree(repository, shaA, jobA);
+    await failedGit(worktrees, "fetch", denied);
+    await failedGit(worktrees, "ls-remote", denied);
+    await failedGit(worktrees, "push", `remote: ${denied}`);
+    await failedGit(worktrees, "push", denied.replace("project.git", "other.git"));
+    await failedGit(worktrees, "push", denied.replace("403", "401"));
+    await failedGit(worktrees, "push", "403\n");
+    await failedGit(worktrees, "push", "remote: 403\n! [remote rejected] (pre-receive hook declined)\n", 1);
+    await failedGit(worktrees, "push", denied, null);
+    await expect(lstat(join(tree.runtimePath, "push-diagnostic"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("tolerates invalid or inaccessible hints without replacing hook evidence", async () => {
+    const worktrees = new Worktrees(root, providerRegistry() as never);
+    const tree = await worktrees.prepareWorktree(repository, shaA, jobA);
+    const hint = join(tree.runtimePath, "push-diagnostic");
+    await writeFile(worktrees.pushRejectionPath(repository, jobA), "remote-head-changed\n");
+    await writeFile(hint, "partial");
+    expect(await worktrees.pushReportedHttp403(repository, jobA)).toBe(false);
+    await rm(hint);
+    await mkdir(hint);
+    await failedGit(worktrees, "push", denied);
+    expect(await worktrees.pushReportedHttp403(repository, jobA)).toBe(false);
+    expect(await worktrees.pushRejectedBeforeUpdate(repository, jobA)).toBe(true);
+  });
+});
 
 describe("managed Git worktrees", () => {
   it("checks out the requested target branch SHA and the exact current MR head", async () => {

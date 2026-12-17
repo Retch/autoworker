@@ -9,6 +9,7 @@ import type { JobRecord, RuntimeTransaction } from "../../src/db/store.js";
 import { ProviderWriteRejected, ReviewBranchConflict } from "../../src/providers/contracts.js";
 import type { DispatchWrite, Review, ThreadNote } from "../../src/providers/contracts.js";
 import { GitLabHttpError } from "../../src/providers/gitlab/client.js";
+import * as worktree from "../../src/runner/worktree.js";
 import { Publisher } from "../../src/worker/publish.js";
 import { pushCandidate, remoteHead } from "../../src/worker/git.js";
 import { commentDigest } from "../../src/workflows/review.js";
@@ -344,12 +345,14 @@ function makePublisher(options: {
   } as never);
   const worktrees = {
     readReply: vi.fn(async () => "A reply."),
+    fetchBase: vi.fn(),
     repositoryDirectory: vi.fn(async () => "/tmp/publication-rejection-test"),
     candidateAvailable: vi.fn(async () => true),
     pushRejectedBeforeUpdate: vi.fn(async () => false),
+    pushReportedHttp403: vi.fn(async () => false),
     pushRejectionPath: vi.fn(() => "/tmp/publication-rejection-test/push-rejected"),
   };
-  const publisher = new Publisher({
+  const newPublisher = () => new Publisher({
     store: databaseFixture.store as never,
     config: { loadConfig: vi.fn(async () => ({})) } as never,
     control: { guardedDispatch: harness.guardedDispatch } as never,
@@ -357,8 +360,20 @@ function makePublisher(options: {
     worktrees: worktrees as never,
   });
   return {
-    ...databaseFixture, provider: harness.provider, publisher, guardedDispatch: harness.guardedDispatch, worktrees,
+    ...databaseFixture, provider: harness.provider, publisher: newPublisher(), newPublisher,
+    guardedDispatch: harness.guardedDispatch, worktrees,
   };
+}
+
+function pushFixture(dispatching: "push" | null) {
+  return makePublisher({
+    initialJob: implementationJob({ completedSteps: [] }),
+    initialPublication: publication({
+      expectedSha: null, candidateSha, pushedSha: null, reviewIid: null,
+      reviewUrl: null, reviewHeadSha: null, replyMarker: null, dispatching,
+    }),
+    providerOptions: { writeEffect: "draft", draftReview: { ...review, headSha: candidateSha } },
+  });
 }
 
 describe("publication rejection settlement", () => {
@@ -531,26 +546,11 @@ describe("publication rejection settlement", () => {
   });
 
   it.each(["active", "settled"] as const)("%s recovery preserves an unknown armed push", async mode => {
-    const pushJob = implementationJob({ completedSteps: [] });
-    const fixture = makePublisher({
-      initialJob: pushJob,
-      initialPublication: publication({
-        branch: botBranch(pushJob),
-        expectedSha: null,
-        candidateSha,
-        pushedSha: null,
-        reviewIid: null,
-        reviewUrl: null,
-        reviewHeadSha: null,
-        replyMarker: null,
-        dispatching: "push",
-      }),
-      providerOptions: { writeEffect: "draft" },
-    });
+    const fixture = pushFixture("push");
     vi.mocked(remoteHead).mockResolvedValue(null);
 
     if (mode === "active") {
-      await expect(fixture.publisher.resumePublication(pushJob.id, fixture.attempt)).resolves.toBe("retry");
+      await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
       expect(fixture.state.job.terminalAt).toBeNull();
       expect(fixture.state.publication).toMatchObject({ dispatching: "push", outcome: "intent" });
     }
@@ -562,6 +562,85 @@ describe("publication rejection settlement", () => {
     });
     expect(fixture.guardedDispatch).not.toHaveBeenCalled();
     expect(pushCandidate).not.toHaveBeenCalled();
+  });
+
+  it.each(["active", "settled"] as const)("%s recovery reports a push 403 without replaying or clearing it", async mode => {
+    const fixture = pushFixture(null);
+    vi.mocked(remoteHead).mockResolvedValue(null);
+    const submit = vi.fn(async () => {
+      fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
+      throw new Error("Trusted Git operation failed.");
+    });
+    vi.mocked(pushCandidate).mockImplementationOnce(async (
+      _cache, _credential, _branch, _expectedSha, _candidate, _rejectionPath, dispatch,
+    ) => dispatch(submit));
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
+    expect(fixture.state.publication).toMatchObject({ dispatching: "push", outcome: "intent" });
+    expect(fixture.state.job.terminalAt).toBeNull();
+    fixture.publisher = fixture.newPublisher();
+    await reconcile(fixture, mode);
+
+    expect(fixture.state.job).toMatchObject({ state: "needs_attention", reasonCode: "GIT_PUSH_HTTP_403" });
+    expect(fixture.state.publication).toMatchObject({
+      candidateSha, pushedSha: null, dispatching: "push", outcome: "ambiguous",
+    });
+    expect(submit).toHaveBeenCalledOnce();
+    expect(pushCandidate).toHaveBeenCalledOnce();
+    expect(fixture.provider.createDraftReview).not.toHaveBeenCalled();
+  });
+
+  it("prioritizes a later confirmed push over an HTTP 403 hint", async () => {
+    const fixture = pushFixture("push");
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
+    vi.mocked(remoteHead).mockResolvedValueOnce(null).mockResolvedValue(candidateSha);
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
+    await expect(fixture.newPublisher().resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("succeeded");
+    expect(fixture.state.publication).toMatchObject({ pushedSha: candidateSha, outcome: "confirmed", dispatching: null });
+    expect(pushCandidate).not.toHaveBeenCalled();
+    expect(fixture.provider.createDraftReview).toHaveBeenCalledOnce();
+  });
+
+  it("recognizes the candidate under a newer remote commit despite a 403 hint", async () => {
+    const fixture = pushFixture("push");
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
+    const newerHead = "c".repeat(40);
+    vi.mocked(remoteHead).mockResolvedValue(newerHead);
+    fixture.worktrees.fetchBase.mockResolvedValue({ sha: newerHead, defaultBranch: "main" });
+    using git = vi.spyOn(worktree, "workerGit").mockResolvedValue(Buffer.from(`${candidateSha}\n`));
+
+    await reconcile(fixture, "settled");
+
+    expect(git).toHaveBeenCalledWith(expect.any(String), ["merge-base", candidateSha, newerHead]);
+    expect(fixture.state.publication).toMatchObject({ pushedSha: candidateSha, dispatching: null });
+    expect(fixture.state.job.reasonCode).toBe("PUBLICATION_INCOMPLETE");
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+    expect(pushCandidate).not.toHaveBeenCalled();
+  });
+
+  it("preserves an unavailable push observation despite an HTTP 403 hint", async () => {
+    const fixture = pushFixture("push");
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
+    vi.mocked(remoteHead).mockRejectedValueOnce(new Error("read failed"));
+
+    await reconcile(fixture, "settled");
+    expect(fixture.state.job.reasonCode).toBe("PUBLICATION_READ_UNAVAILABLE");
+    expect(fixture.state.publication).toMatchObject({ dispatching: "push", outcome: "ambiguous" });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
+  });
+
+  it("retains the cancellation cause when an unresolved push reports HTTP 403", async () => {
+    const fixture = pushFixture("push");
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
+    fixture.state.job.state = "cancel_requested";
+    fixture.state.job.cancelReasonCode = "MANUAL_CANCEL";
+    vi.mocked(remoteHead).mockResolvedValue(null);
+
+    await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("needs_attention");
+    expect(fixture.state.job).toMatchObject({ reasonCode: "GIT_PUSH_HTTP_403", cancelReasonCode: "MANUAL_CANCEL" });
+    expect(fixture.state.publication).toMatchObject({ dispatching: "push", outcome: "ambiguous" });
+    expect(fixture.guardedDispatch).not.toHaveBeenCalled();
   });
 
   it.each(["active", "settled"] as const)("%s recovery records a lost draft response found by observation", async mode => {
@@ -654,22 +733,8 @@ describe("publication rejection settlement", () => {
   });
 
   it.each(["active", "settled"] as const)("%s recovery settles a proven pre-push refusal as conflict", async mode => {
-    const pushJob = implementationJob({ completedSteps: [] });
-    const fixture = makePublisher({
-      initialJob: pushJob,
-      initialPublication: publication({
-        branch: botBranch(pushJob),
-        expectedSha: null,
-        candidateSha,
-        pushedSha: null,
-        reviewIid: null,
-        reviewUrl: null,
-        reviewHeadSha: null,
-        replyMarker: null,
-        dispatching: "push",
-      }),
-      providerOptions: { writeEffect: "draft" },
-    });
+    const fixture = pushFixture("push");
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
     fixture.worktrees.pushRejectedBeforeUpdate.mockResolvedValue(true);
 
     await reconcile(fixture, mode);
@@ -687,22 +752,7 @@ describe("publication rejection settlement", () => {
     { name: "lost response with the push observed remotely", outcome: "confirmed", observedSha: candidateSha, losesResponse: true },
     { name: "uncertain response with no observed push", outcome: "ambiguous", observedSha: null, losesResponse: true },
   ] as const)("reconciles a push: $name without replaying an uncertain write", async scenario => {
-    const fixture = makePublisher({
-      initialJob: implementationJob({ completedSteps: [] }),
-      initialPublication: publication({
-        expectedSha: null,
-        candidateSha,
-        pushedSha: null,
-        reviewIid: null,
-        reviewUrl: null,
-        reviewHeadSha: null,
-        replyMarker: null,
-      }),
-      providerOptions: {
-        writeEffect: "draft",
-        draftReview: { ...review, headSha: candidateSha },
-      },
-    });
+    const fixture = pushFixture(null);
     const beginPush = vi.fn(async () => {
       if (scenario.losesResponse) throw new Error("push response was lost");
     });
@@ -1064,6 +1114,7 @@ describe("publication rejection settlement", () => {
       },
     });
 
+    fixture.worktrees.pushReportedHttp403.mockResolvedValue(true);
     await expect(fixture.publisher.resumePublication(fixture.state.job.id, fixture.attempt)).resolves.toBe("retry");
     expect(fixture.state.job.terminalAt).toBeNull();
     expect(fixture.state.publication).toMatchObject({ dispatching: effect, outcome: "intent" });

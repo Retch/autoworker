@@ -133,6 +133,16 @@ restores the original paths so filtering cannot publish deletions.
   already up to date). The hook refuses it before submission rather than
   claiming ownership of the remote head. The worktree cannot
   configure or replace the hook.
+- For a failed HTTPS push, `workerGit` checks exit status 128 and Git's final
+  `fatal: unable to access` line for the configured URL and HTTP 403. It
+  discards the raw error and saves only `GIT_PUSH_HTTP_403` in the private
+  `push-diagnostic` file beside the hook marker. The hint survives retries on
+  the worker volume and is removed with the job directory. Missing, invalid
+  or unreadable hints fall back to `PUSH_NOT_CONFIRMED` after an inconclusive
+  successful read. A confirmed candidate (including an ancestor of the remote
+  head), a proven hook conflict or a failed read always takes precedence.
+  The hint never clears `dispatching`, releases the repository or changes
+  the retry budget.
 - Freeze the candidate before running checks. Launch the configured argv in
   its own process group as UID/GID 12001, without the model key, GitLab PAT,
   or database credentials. After the ACP process exits, erase its home and

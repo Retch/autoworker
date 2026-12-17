@@ -23,7 +23,7 @@ type ArmedObservation =
   | { kind: "observed"; effect: ObservedEffect }
   | { kind: "proven_push_conflict" }
   | { kind: "unavailable" }
-  | { kind: "unknown"; reason: "PUSH_NOT_CONFIRMED" | "PUBLICATION_RESULT_UNKNOWN" };
+  | { kind: "unknown"; reason: "PUSH_NOT_CONFIRMED" | "GIT_PUSH_HTTP_403" | "PUBLICATION_RESULT_UNKNOWN" };
 
 class ArtifactUnavailable extends Error {
   constructor(readonly code: "CANDIDATE_ARTIFACT_UNAVAILABLE" | "REPLY_ARTIFACT_UNAVAILABLE") { super(code); }
@@ -194,13 +194,13 @@ export class Publisher {
   private async observeArmed(job: JobRecord, publication: PublicationRecord): Promise<ArmedObservation> {
     if (!publication.dispatching) throw new Error("Cannot observe an unarmed publication.");
     try {
-      const effect = await this.observe(job, await this.binding(job), publication);
-      return effect
-        ? { kind: "observed", effect }
-        : {
-          kind: "unknown",
-          reason: publication.dispatching === "push" ? "PUSH_NOT_CONFIRMED" : "PUBLICATION_RESULT_UNKNOWN",
-        };
+      const binding = await this.binding(job);
+      const effect = await this.observe(job, binding, publication);
+      if (effect) return { kind: "observed", effect };
+      if (publication.dispatching !== "push") return { kind: "unknown", reason: "PUBLICATION_RESULT_UNKNOWN" };
+      // A transport diagnostic can explain uncertainty, but cannot prove a rejected update.
+      const reported403 = await this.deps.worktrees.pushReportedHttp403({ source: binding.repository }, job.id);
+      return { kind: "unknown", reason: reported403 ? "GIT_PUSH_HTTP_403" : "PUSH_NOT_CONFIRMED" };
     } catch (error) {
       if (error instanceof ProvenPushConflict) return { kind: "proven_push_conflict" };
       return { kind: "unavailable" };

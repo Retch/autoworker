@@ -104,6 +104,22 @@ function credentialEnvironment(credential: GitCredential): NodeJS.ProcessEnv {
   };
 }
 
+const pushHttp403Hint = "GIT_PUSH_HTTP_403\n";
+
+function pushDiagnosticPath(rejectionPath: string): string {
+  return join(dirname(rejectionPath), "push-diagnostic");
+}
+
+function gitReportedHttp403(error: unknown, remoteUrl: string): boolean {
+  if (!(error instanceof Error) || !("code" in error) || error.code !== 128 ||
+      !("stderr" in error) || !Buffer.isBuffer(error.stderr)) return false;
+  // Match Git's final diagnostic, not a server message prefixed with "remote:".
+  const output = error.stderr.toString("utf8").trimEnd();
+  const lastLine = output.slice(output.lastIndexOf("\n") + 1);
+  return [remoteUrl, `${remoteUrl}/`].some(url =>
+    lastLine === `fatal: unable to access '${url}': The requested URL returned error: 403`);
+}
+
 /** Trusted Git only. Do not execute repository code or configured checks through this function. */
 export async function workerGit(
   directory: string, args: string[], credential?: GitCredential,
@@ -126,7 +142,11 @@ export async function workerGit(
       },
     });
     return stdout;
-  } catch {
+  } catch (error) {
+    if (push && credential && args[0] === "push" && gitReportedHttp403(error, credential.remoteUrl)) {
+      // Best-effort diagnostic only. Never replace the hook's proof of a local refusal.
+      await writeFile(pushDiagnosticPath(push.rejectionPath), pushHttp403Hint, { flag: "wx", mode: 0o600 }).catch(() => {});
+    }
     // Child errors can include raw Git arguments and output; do not propagate them.
     throw new Error("Trusted Git operation failed.");
   }
@@ -265,6 +285,12 @@ export class Worktrees {
 
   pushRejectionPath(repository: RepositoryRef, jobId: string): string {
     return join(this.jobPath(repository, jobId), "push-rejected");
+  }
+
+  async pushReportedHttp403(repository: RepositoryRef, jobId: string): Promise<boolean> {
+    const path = pushDiagnosticPath(this.pushRejectionPath(repository, jobId));
+    const hint = await readFile(path, "utf8").catch(() => null);
+    return hint === pushHttp403Hint;
   }
 
   async pushRejectedBeforeUpdate(repository: RepositoryRef, jobId: string): Promise<boolean> {

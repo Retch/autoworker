@@ -358,8 +358,9 @@ Linux (or another compatible POSIX host); they do not launch a real model.
 The runner suites cover fake-ACP protocol/cancellation behavior, target-branch
 and exact MR-head worktree selection, native skill visibility, isolation and
 restoration of project settings, and cleanup/reconciliation decisions.
-Git process calls are stubbed in the
-worktree suite. The PostgreSQL pending-branch suite covers recovery after an
+The worktree suite stubs Git to test HTTP 403 recognition and redaction.
+The publication tests verify that this hint survives retries without replaying
+the push. The PostgreSQL pending-branch suite covers recovery after an
 accepted push and cancellation before draft creation, but it does not kill a
 child worker process at the external-write boundary.
 
@@ -455,6 +456,13 @@ job requires manual verification; periodic reconciliation skips it.
 `PUSH_NOT_CONFIRMED` and `PUBLICATION_RESULT_UNKNOWN` mean a successful
 observation did not prove the armed effect. These distinct outcomes retain
 their evidence and are never replayed automatically.
+
+If Git reported HTTP 403 during the push and a successful branch read still
+cannot confirm the commit, `jobs get <id>` shows `GIT_PUSH_HTTP_403` in
+`job.reasonCode` instead of `PUSH_NOT_CONFIRMED`. Check the token's `Code: Push`
+permission, bot membership, branch rules and proxy policy. The code does not
+prove which permission is missing or whether the ref changed. Verify the
+remote branch before any repair.
 
 A `needs_attention` job with an unresolved dispatch retains its publication
 record and blocks other runs for the same repository. If a recovered draft
