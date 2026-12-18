@@ -238,6 +238,30 @@ and [the authoring skill](.agents/skills/autoworker-config/SKILL.md). Add
 feedback handling only when the pilot needs issue or merge-request comments:
 reuse the example's full profile and add its feedback workflow and binding.
 
+**Editor help.** Open the application checkout in VS Code with the Red Hat
+YAML extension. The [workspace settings](.vscode/settings.json) associate
+each file in `examples/config/` with its V1 schema for completion, hover
+descriptions and validation.
+
+For a separate configuration checkout, open it as the workspace root and
+merge the following into its `.vscode/settings.json`. Adjust `../autoworker`
+to the relative path of the application checkout matching your deployment.
+
+```json
+{
+  "yaml.schemas": {
+    "../autoworker/schemas/v1/autoworker.schema.json": "autoworker.yaml",
+    "../autoworker/schemas/v1/source.schema.json": "sources/*.yaml",
+    "../autoworker/schemas/v1/profile.schema.json": "profiles/*.yaml",
+    "../autoworker/schemas/v1/workflow.schema.json": "workflows/*.yaml",
+    "../autoworker/schemas/v1/binding.schema.json": "bindings/*.yaml"
+  }
+}
+```
+
+Run `config validate` to check references across files, such as whether a
+workflow's profile exists and permits its action.
+
 Put project instructions in `AGENTS.md` and optional skills in the **target
 repository**, for example `.agents/skills/code-review/SKILL.md`. OpenCode
 discovers `.agents/skills/`, `.claude/skills/` and `.opencode/skills/` at the

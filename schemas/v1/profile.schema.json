@@ -1,13 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Autoworker V1 profile",
+  "description": "Model, instructions and allowed actions shared by workflows that reference this profile.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "model", "instructions", "permittedActions"],
   "properties": {
     "id": { "$ref": "#/definitions/id" },
-    "model": { "type": "string", "pattern": "^[^/\\s]+/\\S+$" },
-    "instructions": { "type": "string", "minLength": 1 },
+    "model": {
+      "description": "OpenCode model in provider/model format. The CLI checks syntax; the worker checks availability at runtime.",
+      "type": "string", "pattern": "^[^/\\s]+/\\S+$", "examples": ["openai/gpt-5.2"]
+    },
+    "instructions": {
+      "description": "Mandatory instructions for each run. OpenCode discovers optional skills in the target repository.",
+      "type": "string", "minLength": 1,
+      "examples": ["Make the smallest change that solves the issue. Leave merging to the reviewers."]
+    },
     "permittedActions": {
+      "description": "Actions a workflow may request with this profile. Allow only the actions it needs.",
+      "examples": [["implement"], ["implement", "handle_feedback"], ["reply"]],
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
@@ -15,6 +26,9 @@
     }
   },
   "definitions": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
+    "id": {
+      "description": "Profile ID referenced by workflows. Must match the filename without .yaml.",
+      "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$", "examples": ["pilot"]
+    }
   }
 }

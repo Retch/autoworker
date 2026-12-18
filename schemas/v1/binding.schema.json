@@ -1,18 +1,31 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Autoworker V1 binding",
+  "description": "Connect one workflow to the projects that provide its issues and target repository.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "workflow", "slots"],
   "properties": {
-    "id": { "$ref": "#/definitions/id" },
-    "workflow": { "$ref": "#/definitions/id" },
-    "enabled": { "type": "boolean", "default": true },
+    "id": {
+      "description": "Stable binding ID. Must match the filename without .yaml. Keep this ID when updating a linked implementation.",
+      "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["pilot-implement"]
+    },
+    "workflow": {
+      "description": "ID of the workflow in workflows/ that defines the slot names and action.",
+      "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["implement"]
+    },
+    "enabled": {
+      "description": "Set to false to disable routing and revoke this binding's approvals when the revision is activated.",
+      "type": "boolean", "default": true
+    },
     "onDescriptionChange": {
       "type": "boolean",
       "default": false,
-      "description": "Run an approved implementation again when the issue description changes."
+      "description": "Rerun an approved implementation on a description edit. Enable on the original implement binding with work_item.updated."
     },
     "slots": {
+      "description": "Map both workflow slot names to source IDs from sources/, even when both point to the same project.",
+      "examples": [{ "issues": "pilot", "target": "pilot" }],
       "type": "object",
       "propertyNames": { "$ref": "#/definitions/id" },
       "additionalProperties": { "$ref": "#/definitions/id" }

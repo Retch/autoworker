@@ -1,23 +1,51 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Autoworker V1 source",
+  "description": "A GitLab project that a binding can use for issues, the target repository or both.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "provider", "baseUrl", "projectId", "webhookSecretRef", "webhookVerification", "botTokenRef", "policy"],
   "properties": {
-    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" },
-    "provider": { "const": "gitlab" },
-    "baseUrl": { "type": "string", "pattern": "^https://" },
-    "projectId": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-    "webhookSecretRef": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
-    "webhookVerification": { "enum": ["signing-token", "legacy-secret"] },
-    "botTokenRef": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+    "id": {
+      "description": "Source ID used in bindings and the webhook URL. Must match the filename without .yaml.",
+      "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$", "examples": ["pilot"]
+    },
+    "provider": { "const": "gitlab", "description": "GitLab is the only production provider in V1." },
+    "baseUrl": {
+      "description": "HTTPS base URL of the GitLab instance, without the project path or credentials.",
+      "type": "string", "pattern": "^https://", "examples": ["https://gitlab.example.com"]
+    },
+    "projectId": {
+      "description": "Numeric GitLab project ID, not an issue number or project name.",
+      "type": "integer", "minimum": 1, "maximum": 9007199254740991, "examples": [123]
+    },
+    "webhookSecretRef": {
+      "description": "Name of the webhook verification secret. Never put the secret value in YAML.",
+      "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$", "examples": ["PILOT_GITLAB_WEBHOOK"]
+    },
+    "webhookVerification": {
+      "description": "Match the GitLab webhook setup: signing-token verifies the signature; legacy-secret checks the secret header.",
+      "enum": ["signing-token", "legacy-secret"]
+    },
+    "botTokenRef": {
+      "description": "Name of the bot's GitLab access token secret. Use a different reference from webhookSecretRef.",
+      "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$", "examples": ["PILOT_GITLAB_BOT_PAT"]
+    },
     "policy": {
+      "description": "Identify the bot and the users allowed to trigger work by their numeric GitLab IDs.",
       "type": "object",
       "additionalProperties": false,
       "required": ["botUserId", "authorizedActorIds"],
       "properties": {
-        "botUserId": { "$ref": "#/definitions/userId" },
-        "authorizedActorIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/userId" } }
+        "botUserId": {
+          "description": "GitLab account that owns the bot token. The bot cannot trigger its own work.",
+          "allOf": [{ "$ref": "#/definitions/userId" }], "examples": [456]
+        },
+        "authorizedActorIds": {
+          "description": "Users allowed to trigger workflows. Exclude botUserId. An empty list authorizes nobody.",
+          "type": "array", "uniqueItems": true, "items": { "$ref": "#/definitions/userId" },
+          "examples": [[789]]
+        }
       }
     }
   },
