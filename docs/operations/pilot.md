@@ -293,6 +293,11 @@ but cannot prove that the model service accepts generation requests.
 
 ## Activate a reviewed config revision
 
+V1 does not automatically load configuration updates. Fetching a new commit
+or restarting the services leaves the active revision unchanged. Run
+`config apply` explicitly for each update. If the command rejects the
+revision, the current configuration stays active.
+
 In the separate authoring checkout, start with [the example](../../examples/config/)
 and [authoring skill](../../.agents/skills/autoworker-config/SKILL.md).
 Review the diff, target project and actor IDs before committing.

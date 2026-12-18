@@ -293,9 +293,14 @@ Pass `--config <config-checkout>` to point configuration commands at the
 separate configuration repository. `config validate` and `workflow simulate` read its
 working tree unless given `--revision <ref>`. `config diff` compares the YAML
 in the working tree with `HEAD`; use `--revision <ref>` for a committed
-candidate and `--base-revision <ref|none>` for a different baseline. Only activate a
-reviewed commit by its full SHA with an expected active revision (the previous
-full SHA, or `none` for first activation); never activate a working tree.
+candidate and `--base-revision <ref|none>` for a different baseline.
+
+**V1 requires manual configuration activation.** Editing YAML, committing or
+pushing changes, and running `config validate` do not change the active
+configuration. Only a successful [`autoworker config apply`](docs/operations/pilot.md#activate-a-reviewed-config-revision)
+activates a reviewed commit. Supply its full SHA and the expected active SHA
+(`none` for first activation). If validation fails, the current revision stays active.
+
 In simulation, `requestedBinding` identifies the binding used to select the
 source for the sanitized payload. The production router can select a different binding.
 `winner` reports the selected workflow's filters, target, action (including
