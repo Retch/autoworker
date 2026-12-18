@@ -33,7 +33,10 @@ Apply these principles to implementation, planning and code reviews.
   asking. Always run database-independent tests with:
   `env -u AUTOWORKER_TEST_DATABASE_URL -u DATABASE_URL npm test`
 - Never run database-backed tests without explicit user approval,
-  even if a test database is already configured. Ask first.
+  including embedded PostgreSQL. Ask first.
+- With approval, use `npm run test:db` to run the full suite with a
+  temporary local PostgreSQL 19 instance as a non-root user. Use an
+  existing disposable test database only when explicitly requested.
 - Respect explicit user instructions to skip tests.
 
 ## Keep reviews pragmatic

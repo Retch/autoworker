@@ -9,6 +9,8 @@
     "autoworker": "node dist/src/cli/main.js",
     "pretest": "npm run build",
     "test": "vitest run",
+    "pretest:db": "npm run build",
+    "test:db": "exec node tests/support/run-database-tests.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -21,6 +23,7 @@
   "devDependencies": {
     "@types/node": "^26.0.0",
     "@types/pg": "8.23.1",
+    "embedded-postgres": "19.0.0-beta.20",
     "typescript": "~5.9.3",
     "vitest": "^4.0.0"
   }

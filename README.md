@@ -360,6 +360,28 @@ For details on creating and rotating Podman secrets, see
 
 ## Tests
 
+For the full suite in a fresh checkout, use Node.js 26 and Git as a non-root
+user on a supported POSIX host:
+
+```bash
+npm ci
+npm run test:db
+```
+
+`test:db` builds the project and starts one temporary PostgreSQL 19 server
+from `embedded-postgres` on a free loopback port. It creates `autoworker_test`
+and passes its URL to Vitest, ignoring inherited `AUTOWORKER_TEST_DATABASE_URL`
+and `DATABASE_URL` values. A startup failure fails the command. The runner
+stops PostgreSQL and removes its temporary files after the run, including on
+test failure, SIGINT or SIGTERM. To run a subset, pass a Vitest filter, e.g.
+`npm run test:db -- tests/integration/ingress.test.ts`.
+
+CI and sandboxes need the platform-specific optional npm package, permission
+to run native child processes, a writable temporary directory and loopback TCP.
+No separate database service or container runtime is required. If install
+scripts are disabled, the runner recreates missing library symlinks in
+`node_modules` and needs write access there.
+
 Run the database-independent suite (including the production build) and
 type check with both database environment variables explicitly unset:
 
@@ -409,8 +431,9 @@ identity or advisory locks fail the tests instead of skipping them.
 `DATABASE_URL` is never a fallback. The direct database helper is stricter:
 calling it with an unset or empty explicit test URL throws.
 
-To run the PostgreSQL-backed suites, provide the explicit URL of a disposable
-database named `autoworker_test` or `autoworker_test_<suffix>`:
+To use an existing server instead (for example, to test against the deployment's
+PostgreSQL 17), run `npm test` with the explicit URL of a disposable database
+named `autoworker_test` or `autoworker_test_<suffix>`:
 
 ```bash
 export AUTOWORKER_TEST_DATABASE_URL='postgresql://<test-user>:<test-password>@127.0.0.1:5432/autoworker_test'
@@ -426,7 +449,8 @@ deliveries by their exact IDs, verify fixture rows are gone, and restore the
 previous active revision while holding the lock.
 
 For the database-backed repeatability check, keep the same disposable URL set
-and run the full suite twice without resetting the database:
+and run the full suite twice without resetting the database. Each `test:db`
+invocation creates a fresh cluster, so use `npm test` for this check:
 
 ```bash
 npm test
