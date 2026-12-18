@@ -10,12 +10,14 @@ Store approved implementation plans in `docs/plans/` using `YYYY-MM-DD-<topic>.m
 
 Human readability and maintainability are primary design goals.
 
-- Prefer the simplest solution that satisfies the actual requirements.
+- Prefer the simplest solution that satisfies the actual requirements (KISS).
 - Favor explicit control flow and descriptive names over clever code.
 - Keep business rules in one place and avoid duplicated decisions.
-- Introduce abstractions only when they solve a concrete problem.
+- Add abstractions, dependencies or configuration options only to solve
+  a current problem (YAGNI).
 - Avoid speculative features, unnecessary layers and premature optimization.
 - Keep tests readable, with minimal mocking and realistic scenarios.
+- Keep changes focused on the requested task. Leave unrelated refactoring for a separate change.
 - Prefer small, incremental changes over large rewrites.
 - Never sacrifice correctness, security or reliable recovery for simplicity.
 
@@ -71,7 +73,7 @@ alongside any contract changes.
 
 - For every change, update affected documentation in the same change.
 - Update `README.md` for changes to behavior, setup, development, tests, or architecture.
-- Update the Mermaid diagram when components or flows change.
+- Update the Mermaid diagram when a change affects a component or flow it shows.
 - Update operations documentation for deployment, diagnostics, or recovery changes.
 - Update existing plans in place when decisions change.
 - Keep schemas, examples, and configuration-authoring skills aligned.
