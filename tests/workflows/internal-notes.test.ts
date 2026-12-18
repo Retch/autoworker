@@ -233,6 +233,25 @@ describe("comment workflow guards and routing", () => {
     expect(state.queueCalls).toHaveLength(0);
   });
 
+  it("ignores review feedback bound to another issue source ID for the same project", async () => {
+    const body = "Why does this happen?";
+    const state = setup(body, false);
+    const aliasBinding = {
+      ...feedbackBinding,
+      workItems: { ...source, id: "gitlab-alias" },
+    };
+
+    const result = await enqueueReviewTask(
+      state.dependencies as never, state.tx, state.delivery, aliasBinding, commentEvent(body),
+      state.accepted, state.current, new AbortController().signal,
+    );
+
+    expect(result).toEqual({ state: "ignored", reasonCode: "WORK_LINK_MISMATCH" });
+    expect(state.receiptWrites).toHaveLength(0);
+    expect(state.jobs).toHaveLength(0);
+    expect(state.queueCalls).toHaveLength(0);
+  });
+
   it("ignores a non-bot merge request before reading the comment or creating a receipt", async () => {
     const body = "@autoworker explain the current behavior";
     const state = setup(body, false, { reviewAuthorId: 18 });

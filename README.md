@@ -67,6 +67,10 @@ open merge request created and linked by Autoworker. On the linked issue, start
 the comment with `@autoworker` followed by whitespace or the end of the comment.
 Internal, edited, system and bot notes do not trigger work.
 
+Use the same issue source ID in the feedback binding that the implementation
+used to create the link. The dispatcher ignores a different ID with
+`WORK_LINK_MISMATCH`, even if both IDs point to the same GitLab project.
+
 One OpenCode session reads the comment, public discussion and checkout. It
 answers questions, asks for clarification or makes a requested change and
 summarizes it. For example, “Why do we use a loop?” calls for an explanation;

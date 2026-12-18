@@ -77,7 +77,8 @@ export async function enqueueReviewTask(
   if (subject.kind === "work_item" && !/^@autoworker(?:\s|$)/iu.test(event.comment.body.trimStart())) {
     return { state: "ignored", reasonCode: "NO_MENTION" };
   }
-  if (link.workItemProjectKey !== repositoryKey(binding.workItems) ||
+  if (link.workItemSourceId !== binding.workItems.id ||
+      link.workItemProjectKey !== repositoryKey(binding.workItems) ||
       link.branch !== botBranch(link)) return { state: "ignored", reasonCode: "WORK_LINK_MISMATCH" };
   const repository = binding.repository;
   const review = await deps.providers.get(repository.provider).loadReview(repository, {
