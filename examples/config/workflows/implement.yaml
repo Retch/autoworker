@@ -1,0 +1,11 @@
+id: implement
+events: [work_item.created, work_item.updated]
+priority: 100
+profile: pilot
+slots:
+  workItems: issues
+  repository: target
+approval:
+  label: "agent:ready"
+action:
+  type: implement

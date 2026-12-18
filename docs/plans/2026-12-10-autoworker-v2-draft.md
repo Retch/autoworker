@@ -2,14 +2,15 @@
 
 > **Status: Draft — non-final.** Review after the V1 GitLab pilot. This draft records the intended scope and open decisions; it is not an approved implementation plan.
 
-**Goal:** Add a multi-user Angular operations interface with project-scoped access, and support GitHub and Azure DevOps Services alongside GitLab.
+**Goal:** Add a multi-user Angular operations interface with project-scoped access, support GitHub and Azure DevOps Services alongside GitLab, and add both Codex CLI and Claude Code as ACP agents alongside OpenCode.
 
 **Baseline:** [Autoworker V1 Implementation Plan](2026-12-10-autoworker-v1.md). V2 builds on the provider contracts, explicit source and target bindings, approval and cancellation rules, PostgreSQL and pg-boss job lifecycle, and OpenCode V2 ACP runner from V1.
 
 ## Shared constraints
 
 - YAML in Git remains the configuration source of truth. The CLI, agent skill, and browser use the same schema and validation rules. Draft edits in the browser do not affect the active Git revision.
-- Use PATs for provider access. Do not add OAuth. Verify incoming webhooks separately from authenticating outgoing provider requests.
+- Use PATs for GitLab, GitHub and Azure DevOps access. Do not add OAuth to those adapters. Verify incoming webhooks separately from authenticating outgoing provider requests.
+- Before first start, use each configured agent's native login on the worker, following V1's [OpenCode pattern](../operations/pilot.md#log-in-to-opencode). Give each agent its own persistent home for accounts, configuration and session history. Keep agent and model credentials out of YAML, the web UI and Autoworker's database. Separate trust domains require separate workers and homes; project roles do not isolate jobs on one worker.
 - The new adapters reuse the shared routing, scheduling, approval, cancellation, and publication recovery logic. Their job is to translate provider events and perform authorized provider operations.
 - Keep provider credentials on the server. Do not expose secrets, full prompts, or raw provider payloads in the browser.
 - Plan one shared Autoworker installation with multiple users and project-scoped roles. Browser identities are separate from provider PATs and webhook actor identities.
@@ -18,7 +19,7 @@
 
 Assign configuration to stable internal Autoworker project IDs rather than to individuals. Project IDs are independent of GitLab project IDs, GitHub repository IDs and Azure DevOps project IDs. Keep sources, profiles, workflows and bindings under `projects/<project-id>/`; put reusable definitions in `shared/`. A project can reference its own definitions and approved shared definitions, not another project's private configuration. A shared definition does not grant access to any project's inputs, credentials, or jobs.
 
-Keep project membership and roles in the approved configuration repository. `access.yaml` references stable authenticated user IDs, not emails or display names. Accounts and sessions are managed separately from YAML. The authentication mechanism must not require OAuth.
+Keep project membership and roles in the approved configuration repository. `access.yaml` references stable authenticated user IDs, not emails or display names. Browser accounts and sessions are managed separately from YAML. Browser authentication must not require OAuth.
 
 ```yaml
 # access.yaml
@@ -80,6 +81,14 @@ For the pilot, restrict direct access to the shared configuration repository to 
 
 **Acceptance:** An approved work item creates a draft PR in the configured repository even when the Azure DevOps project has multiple repositories. Withdrawing approval stops a running write job; review feedback updates the same PR.
 
+### 5. ACP agents
+
+- [ ] Support OpenCode, Codex CLI and Claude Code via ACP over stdio. All three are required for V2. Keep workflow permissions, cancellation, Git operations and publication under worker control.
+- [ ] Select the agent and model separately in each profile. Never infer the agent from the model provider. Extend V1's syntax-only configuration check to verify that the intended worker supports the selected agent and that the model is available to that agent. Report an unreachable worker separately from an unsupported agent or unavailable model.
+- [ ] Start each attempt with a fresh ACP session, Git worktree and temporary files. Use the selected agent's native login and require model confirmation before prompting. Never silently substitute another agent or model.
+
+**Acceptance:** Run the same workflow with each of the three agents. Verify the selected agent and model, then replace the worker and confirm that each login and prior history survive while the next run uses a new session and worktree. Reject an unsupported agent and a model available only to a different agent. If the model becomes unavailable after validation, fail before prompting.
+
 ## Finalize after the V1 pilot
 
 1. Review the V1 contract against real GitHub and Azure DevOps payloads, especially actor identities, approval changes, and threaded comments.
@@ -89,6 +98,10 @@ For the pilot, restrict direct access to the shared configuration repository to 
 5. Decide whether Angular only exports YAML or also offers to open a merge or pull request in the configuration repository.
 
 ## Release gate
+
+Pass the [ACP agent acceptance criteria](#5-acp-agents) for OpenCode, Codex CLI and Claude Code. Verify that neither YAML exports nor the web UI contain agent or model credentials.
+
+Once a second production adapter is available, switch a compatible workflow from GitLab to that provider by changing only its YAML binding to use preconfigured sources. Verify that equivalent events select the same action and the target specified by each binding.
 
 Run the same end-to-end scenarios on all three providers: approve a work item, publish a reviewable MR or PR, apply a follow-up from a comment, and stop a write job by withdrawing approval. Interrupt a worker after its push and verify that recovery does not create a duplicate review. Confirm that GitLab's V1 behavior and the agent-facing CLI still pass their acceptance scenarios.
 

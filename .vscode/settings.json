@@ -1,0 +1,9 @@
+{
+  "yaml.schemas": {
+    "./schemas/v1/autoworker.schema.json": "examples/config/autoworker.yaml",
+    "./schemas/v1/source.schema.json": "examples/config/sources/*.yaml",
+    "./schemas/v1/profile.schema.json": "examples/config/profiles/*.yaml",
+    "./schemas/v1/workflow.schema.json": "examples/config/workflows/*.yaml",
+    "./schemas/v1/binding.schema.json": "examples/config/bindings/*.yaml"
+  }
+}

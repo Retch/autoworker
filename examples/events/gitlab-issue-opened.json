@@ -1,0 +1,14 @@
+{
+  "object_kind": "issue",
+  "project": { "id": 123 },
+  "user": { "id": 789 },
+  "object_attributes": {
+    "action": "open",
+    "iid": 12,
+    "state": "opened",
+    "title": "Clarify the example README",
+    "description": "Explain how to run the example.",
+    "created_at": "2026-12-10T12:00:00Z"
+  },
+  "labels": [{ "title": "agent:ready" }]
+}

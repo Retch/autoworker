@@ -1,0 +1,115 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Autoworker V1 workflow",
+  "description": "Choose which events match, which profile runs and what the worker may do.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "events", "priority", "profile", "slots", "approval", "action"],
+  "properties": {
+    "id": {
+      "description": "Workflow ID referenced by bindings. Must match the filename without .yaml.",
+      "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["implement", "feedback"]
+    },
+    "events": {
+      "description": "Use issue creation or updates for implement and comment events for feedback or replies. Closing an issue revokes approval and cannot start an action.",
+      "examples": [["work_item.created", "work_item.updated"], ["work_item.comment.created", "review.comment.created"]],
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": ["work_item.created", "work_item.updated", "work_item.closed", "work_item.comment.created", "review.comment.created"]
+      }
+    },
+    "filters": {
+      "description": "All filters must match. Omit this list to apply only the built-in routing and approval rules.",
+      "examples": [[{ "path": "/workItem/labels", "op": "contains", "value": "bug" }]],
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "op"],
+        "properties": {
+          "path": {
+            "description": "JSON Pointer into the normalized event. Use /raw for GitLab-specific fields.",
+            "type": "string", "pattern": "^/(?:[^~/]|~[01])+(?:/(?:[^~/]|~[01])+)*$",
+            "examples": ["/workItem/labels", "/changes/description", "/comment/body"]
+          },
+          "op": {
+            "description": "equals compares a scalar, exists checks for the field, contains matches a list item or substring, and added checks for a new list item.",
+            "enum": ["equals", "exists", "contains", "added"]
+          },
+          "value": {
+            "description": "Value to match. Omit this field for exists; all other operators require it.",
+            "examples": ["bug", "priority:high"],
+            "anyOf": [{ "type": "boolean" }, { "type": "null" }, { "type": "number" }, { "type": "string" }]
+          }
+        },
+        "if": { "properties": { "op": { "const": "exists" } } },
+        "then": { "properties": { "value": false } },
+        "else": { "required": ["value"], "properties": { "value": true } }
+      }
+    },
+    "priority": {
+      "description": "Only the highest priority match runs. The first binding ID in lexical order wins a tie.",
+      "type": "integer", "minimum": -2147483648, "maximum": 2147483647, "examples": [100]
+    },
+    "profile": {
+      "description": "ID of a profile in profiles/ that permits the selected action.",
+      "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["pilot"]
+    },
+    "slots": {
+      "description": "Give the two roles distinct names. The binding maps these names to source IDs.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workItems", "repository"],
+      "properties": {
+        "workItems": {
+          "description": "Slot name for the project that owns the issues.",
+          "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["issues"]
+        },
+        "repository": {
+          "description": "Slot name for the target repository and merge requests.",
+          "allOf": [{ "$ref": "#/definitions/id" }], "examples": ["target"]
+        }
+      }
+    },
+    "approval": {
+      "description": "Code changes require live implementation approval. Read-only replies do not.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label"],
+      "properties": {
+        "label": {
+          "description": "Issue label required for implementation. Removing it revokes approval. Feedback uses the linked implementation's approval.",
+          "type": "string", "minLength": 1, "examples": ["agent:ready"]
+        },
+        "waitSeconds": {
+          "description": "Delay in seconds for each new job that needs approval. Zero skips the wait, not the approval checks.",
+          "type": "integer", "minimum": 0, "maximum": 2147483647, "default": 30, "examples": [0, 60]
+        }
+      }
+    },
+    "action": {
+      "description": "What the worker should do when this workflow wins.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "description": "implement works on an approved issue. handle_feedback may edit with approval. reply can only answer.",
+          "enum": ["implement", "handle_feedback", "reply"]
+        },
+        "check": {
+          "description": "Executable and arguments to run before pushing. Failure blocks the push. Omit for reply or to report not_run.",
+          "examples": [["npm", "test"]],
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1, "pattern": "^[^\\u0000]+$" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$" }
+  }
+}

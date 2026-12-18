@@ -1,0 +1,11 @@
+id: feedback
+events: [work_item.comment.created, review.comment.created]
+priority: 100
+profile: pilot
+slots:
+  workItems: issues
+  repository: target
+approval:
+  label: "agent:ready"
+action:
+  type: handle_feedback

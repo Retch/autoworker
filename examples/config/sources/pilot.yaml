@@ -1,0 +1,10 @@
+id: pilot
+provider: gitlab
+baseUrl: https://gitlab.example.com
+projectId: 123
+webhookSecretRef: PILOT_GITLAB_WEBHOOK
+webhookVerification: legacy-secret
+botTokenRef: PILOT_GITLAB_BOT_PAT
+policy:
+  botUserId: 456
+  authorizedActorIds: [789]
