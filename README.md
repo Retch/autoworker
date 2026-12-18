@@ -283,8 +283,9 @@ not the live approval checks. Changing the delay affects new jobs, not retries
 or already accepted jobs.
 
 The dispatcher and worker images use Node.js 26 and install `autoworker`.
-To develop locally with Node.js 26 and Git,
-install dependencies with `npm ci`. `npm run typecheck` checks application and
+To develop locally with Node.js 26 and Git, run `nvm use` from the repository
+root to select the version in `.nvmrc`, then install dependencies with
+`npm ci`. `npm run typecheck` checks application and
 test TypeScript (`src/**/*.ts` and `tests/**/*.ts`) using `tsconfig.json`.
 `npm run build` compiles production TypeScript with `tsconfig.build.json` and
 rejects type errors; tests are excluded from production output. It copies the

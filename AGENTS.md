@@ -26,6 +26,13 @@ debug and safely modify the solution without knowing the entire system.
 
 Apply these principles to implementation, planning and code reviews.
 
+## Node.js version
+
+- Before running any `node`, `npm`, or `npx` command in this repository, run
+  `nvm use` from the repository root in the same shell.
+- If the version in `.nvmrc` is not installed, run `nvm install` first, then
+  run `nvm use` before continuing.
+
 ## Test execution
 
 - If the required Node.js version is already available, agents may
